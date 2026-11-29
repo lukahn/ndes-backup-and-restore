@@ -1055,6 +1055,59 @@ two rounds to find.
 See **Minimum permissions** above for the full set, including what
 `mscep_admin` needs.
 
+### When the server cannot get feature payload
+
+`Install-WindowsFeature` fails with `0x800F0906`, `0x800F081F` or `0x800F0954` when
+it needs payload the machine does not carry — most often the .NET 3.5 stack, which
+newer Server builds ship without. On a server with no route to Windows Update there
+is nothing to download from, and the answer is an alternate source.
+
+**You do not need to export anything.** Windows accepts a *running installation* as
+a source, so a server that already has NDES can serve its own component store:
+
+```powershell
+# on the working NDES server: share the Windows folder
+New-SmbShare -Name Windows -Path C:\Windows -ReadAccess 'CONTOSO\NDES-Admins'
+
+# on the new server
+.\migration\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource \\NDES-OLD\C$\Windows
+```
+
+`C$` works too if you would rather use the administrative share. Nothing is copied
+and nothing is exported — the installer reads the payload over SMB, which is what
+Microsoft documents the running-installation source for.
+
+`-FeatureSource` accepts every shape Windows does:
+
+| Value | What it is |
+| --- | --- |
+| `\\NDES-OLD\C$\Windows` | a running installation — share `C:\Windows` on a server that has the features |
+| `D:\sources\sxs` | the SxS folder on installation media (mount the ISO) |
+| `wim:D:\sources\install.wim:2` | a WIM, with the image index after the file name |
+| `C:\mount\Windows` | a mounted image |
+
+The path is validated before anything else happens, because a wrong one otherwise
+surfaces as `0x800F0906` in the middle of the feature step and reads like "no
+internet" rather than "that folder is not a source":
+
+```
+  [ok]   Feature source: \\NDES-OLD\C$\Windows (running installation) - \\NDES-OLD\C$\Windows - the Windows folder is being used as the source
+```
+
+```
+== The -FeatureSource path is not usable
+  [warn] D:\sources\install.wim: that is a .wim file, so it needs the wim: prefix and an image index: wim:D:\sources\install.wim:2
+```
+
+Two things that catch people out, both from Microsoft's own guidance:
+
+- **Match the patch level.** If the new server has a newer cumulative update than
+  the source, the install can fail because the target needs updated files the
+  source does not have. Patch the source machine first, or use media at the same
+  level.
+- **RTM media only, not refresh media.** Refresh media has files removed, and the
+  target may need them.
+
 ### Rotating the service account password
 
 WAS caches the app pool identity credential. Changing `svc_ndes`'s password

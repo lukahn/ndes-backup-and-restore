@@ -70,6 +70,14 @@
     Kerberos resolves on the name the client typed and silently falls back to
     NTLM when there is no SPN for it.
 
+.PARAMETER FeatureSource
+    With -Restore: where to get feature payload from when this server cannot
+    download it. Accepts any of the shapes Windows does - a shared Windows folder
+    from a server that already has the features (\\SERVER\C$\Windows), an SxS
+    folder from installation media (D:\sources\sxs), a WIM with an image index
+    (wim:D:\sources\install.wim:2) or a mounted image. The first needs no export:
+    an existing NDES server can serve its own component store.
+
 .PARAMETER CAConfig
     Override the CA configuration string (default: captured value).
 
@@ -2371,6 +2379,113 @@ function Get-DismFeatureState {
     return [pscustomobject]@{ Name = $Name; Known = $true; State = $state; Message = $message }
 }
 
+function Test-FeatureSource {
+    <#
+        Validates an alternate feature source and reports which documented form it
+        is, so a wrong path fails here with an explanation instead of deep inside
+        servicing with an error that names none of the options.
+
+        Windows accepts these shapes, and only these:
+
+          D:\sources\sxs                 an SxS folder from installation media
+          \\server\share\sxs             the same, over the network
+          wim:D:\sources\install.wim:2   a WIM, with the image index after the colon
+          C:\mount\Windows               a mounted image
+          \\SERVER\C$\Windows            a RUNNING installation
+
+        The last one is the useful one here: a server that already has NDES can
+        serve its own component store over a share, so no payload has to be
+        exported. Microsoft documents it as a repair source for exactly this.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    $raw = ([string]$Path).Trim().Trim('"')
+    if (-not $raw) {
+        return [pscustomobject]@{ Ok = $false; Kind = 'none'; Detail = 'the path is empty' }
+    }
+
+    if ($raw -match '^(?i)wim:(.+):(\d+)$') {
+        $file = $Matches[1]
+        $index = [int]$Matches[2]
+        if (-not (Test-Path -LiteralPath $file)) {
+            return [pscustomobject]@{ Ok = $false; Kind = 'WIM'; Detail = ("the WIM does not exist: {0}" -f $file) }
+        }
+        return [pscustomobject]@{ Ok = $true; Kind = 'WIM'; Detail = ("index {0} of {1}" -f $index, $file) }
+    }
+
+    if ($raw -match '^(?i)wim:') {
+        return [pscustomobject]@{
+            Ok = $false; Kind = 'WIM'
+            Detail = 'a wim: source needs the image index after the file name, for example wim:\\server\share\install.wim:2'
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $raw)) {
+        $hint = if ($raw -match '\.wim$') {
+            'that is a .wim file - prefix it with wim: and add the image index, for example wim:' + $raw + ':2'
+        }
+        elseif ($raw -match '^(?i)[a-z]:' -and -not (Test-Path -LiteralPath (Split-Path -Qualifier $raw))) {
+            'the drive does not exist on this server (is the ISO or disk attached?)'
+        }
+        else {
+            'the path does not exist on this server'
+        }
+        return [pscustomobject]@{ Ok = $false; Kind = 'missing'; Detail = $hint }
+    }
+
+    # A .wim handed over without the wim: prefix and index is the mistake worth
+    # catching here: Windows accepts the path, then fails to find any payload in
+    # it. Check for a file before treating anything as a directory.
+    if (-not (Test-Path -LiteralPath $raw -PathType Container)) {
+        if ($raw -match '(?i)\.wim$') {
+            return [pscustomobject]@{
+                Ok = $false; Kind = 'WIM'
+                Detail = ('that is a .wim file, so it needs the wim: prefix and an image index: wim:{0}:2' -f $raw)
+            }
+        }
+        return [pscustomobject]@{
+            Ok = $false; Kind = 'file'
+            Detail = ('{0} is a file, but a source must be a folder, a Windows folder, or a wim: path with an image index' -f $raw)
+        }
+    }
+
+    # A running or mounted installation: the Windows folder itself.
+    if (Test-Path -LiteralPath (Join-Path $raw 'System32\Config\SOFTWARE')) {
+        $kind = if ($raw -match '^\\\\[^\\]+\\[a-z]\$') { 'running installation' } else { 'mounted image' }
+        return [pscustomobject]@{
+            Ok = $true; Kind = $kind
+            Detail = ("{0} - the Windows folder is being used as the source" -f $raw)
+        }
+    }
+
+    $cabs = @(Get-ChildItem -LiteralPath $raw -Filter '*.cab' -File -ErrorAction SilentlyContinue)
+    if ($cabs.Count -gt 0) {
+        return [pscustomobject]@{ Ok = $true; Kind = 'SxS folder'; Detail = ("{0} ({1:N0} cab file(s))" -f $raw, $cabs.Count) }
+    }
+
+    return [pscustomobject]@{
+        Ok = $false; Kind = 'unknown'
+        Detail = ('{0} exists but looks like neither an SxS folder (no .cab files), a WIM, nor a Windows folder - point at sources\sxs from the installation media, or at the Windows folder of a server that already has the features' -f $raw)
+    }
+}
+
+function Get-FeatureSourceGuidance {
+    <#
+        The four source shapes, as text, for when an install fails and the
+        operator has to work out what to pass.
+    #>
+    return @(
+        'A feature install that needs payload it cannot find fails with 0x800F0906, 0x800F081F or 0x800F0954.'
+        'Point -FeatureSource at any of these, all of which Windows accepts:'
+        '  \\NDES-OLD\C$\Windows           a server that already has the features (share C:\Windows)'
+        '  D:\sources\sxs                  the SxS folder on installation media'
+        '  wim:D:\sources\install.wim:2    a WIM, with the image index after the file name'
+        '  C:\mount\Windows                a mounted image'
+        'The first needs no export at all: an existing NDES server can serve its own component store.'
+        'The source must be at the same patch level as, or newer than, this server, or the install can fail on missing updated files.'
+    )
+}
+
 function Install-FeatureByName {
     <#
         Installs one feature, trying both mechanisms before giving up:
@@ -2637,6 +2752,11 @@ function Install-NdesFeatures {
                     }
                     foreach ($name in $fatal) { Write-FeatureDiagnosis -Name $name }
 
+                    if (-not $FeatureSource) {
+                        Write-Info 'No -FeatureSource was given. If the diagnosis above says the payload is missing rather than the name being wrong, re-run with one:' 'Warn'
+                        foreach ($line in (Get-FeatureSourceGuidance)) { Write-Info ('  ' + $line) 'Warn' }
+                    }
+
                     # Repairing the image is the remaining option, so offer it before
                     # stopping: the operator asked for missing packages to be
                     # installed, not reported.
@@ -2715,7 +2835,11 @@ function Install-NdesFeatures {
     if ($notInstalled.Count -gt 0) {
         Write-Info ('Requested but not installed: {0}' -f ($notInstalled -join ', ')) 'Warn'
         if ($notInstalled | Where-Object { $script:PayloadDependentFeatures -contains $_ }) {
-            Write-Info 'The .NET 3.5 features need the payload: connect to Windows Update, or use Specify an alternate source path (Sources\SxS) as the documentation describes.' 'Warn'
+            Write-Info 'The .NET 3.5 features need payload this server does not carry.' 'Warn'
+        }
+        if (-not $FeatureSource) {
+            Write-Info 'No -FeatureSource was given. Any of these works, and the first needs no export:' 'Warn'
+            foreach ($line in (Get-FeatureSourceGuidance)) { Write-Info ('  ' + $line) 'Warn' }
         }
         $missingRequired = @($notInstalled | Where-Object { $script:RequiredFeatures -contains $_ })
         if ($missingRequired.Count -gt 0) {
@@ -4360,6 +4484,25 @@ function Invoke-Restore {
     param()
 
     Assert-Elevated
+
+    # Validate the alternate source before anything else: a wrong path here
+    # otherwise surfaces as 0x800F0906 halfway through the feature step, which
+    # reads as "no internet" rather than "that folder is not a source".
+    $featureSource = $FeatureSource
+    if ($featureSource) {
+        $sourceCheck = Test-FeatureSource -Path $featureSource
+        if (-not $sourceCheck.Ok) {
+            Write-Step 'The -FeatureSource path is not usable'
+            Write-Info ("{0}: {1}" -f $featureSource, $sourceCheck.Detail) 'Warn'
+            foreach ($line in (Get-FeatureSourceGuidance)) { Write-Info $line 'Warn' }
+            throw ("Not a usable -FeatureSource: {0}" -f $sourceCheck.Detail)
+        }
+        Write-Info ("Feature source: {0} ({1}) - {2}" -f $featureSource, $sourceCheck.Kind, $sourceCheck.Detail) 'Ok'
+
+        # Normalise for the rest of the run, so a quoted path works the same as a
+        # bare one in Install-WindowsFeature and DISM.
+        $FeatureSource = $featureSource
+    }
 
     $bundlePath = Resolve-BundlePath
     $configFile = Join-Path $bundlePath 'ndes-config.json'
