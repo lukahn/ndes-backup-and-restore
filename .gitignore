@@ -48,3 +48,6 @@ password.txt
 .vscode/
 *.tmp
 Thumbs.db
+
+# Editor workspace files
+*.code-workspace
