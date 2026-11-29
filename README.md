@@ -1062,36 +1062,51 @@ it needs payload the machine does not carry — most often the .NET 3.5 stack, w
 newer Server builds ship without. On a server with no route to Windows Update there
 is nothing to download from, and the answer is an alternate source.
 
-**You do not need to export anything.** Windows accepts a *running installation* as
-a source, so a server that already has NDES can serve its own component store:
+**Extract the payload from the media into a folder, and carry the folder.**
+Windows Server installation media carries it in `sources\SxS`, and that folder is
+what an install needs:
 
 ```powershell
-# on the working NDES server: share the Windows folder
-New-SmbShare -Name Windows -Path C:\Windows -ReadAccess 'CONTOSO\NDES-Admins'
-
-# on the new server
-.\migration\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource \\NDES-OLD\C$\Windows
+# on a machine that has the ISO or a mounted media drive - elevated
+.\migration\Export-NdesFeatureSource.ps1 -IsoPath D:\en_windows_server_2019.iso `
+    -Destination C:\NDESMigration\sxs
 ```
 
-`C$` works too if you would rather use the administrative share. Nothing is copied
-and nothing is exported — the installer reads the payload over SMB, which is what
-Microsoft documents the running-installation source for.
+It mounts the image, copies `sources\SxS`, checks the file count survived, dismounts,
+and prints the value to use on the target:
+
+```
+== Use it on the target
+     .\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource C:\NDESMigration\sxs
+```
+
+The copy is roughly 300 MB and contains only `.cab` files and their manifests. Move
+it however bundles are moved — a share, a USB disk, `robocopy`. `-MediaPath` takes a
+drive that is already mounted instead of an ISO.
 
 `-FeatureSource` accepts every shape Windows does:
 
 | Value | What it is |
 | --- | --- |
-| `\\NDES-OLD\C$\Windows` | a running installation — share `C:\Windows` on a server that has the features |
-| `D:\sources\sxs` | the SxS folder on installation media (mount the ISO) |
+| `C:\NDESMigration\sxs` | an `sources\SxS` folder copied from media — the recommended form |
+| `D:\sources\sxs` | the same, straight off mounted media |
 | `wim:D:\sources\install.wim:2` | a WIM, with the image index after the file name |
 | `C:\mount\Windows` | a mounted image |
+
+**There is no supported way to export the payload out of a server that already has
+the feature installed.** DISM's `/Export-Source` only handles capabilities, and it
+copies from a repository rather than from a running system — so the media *is* the
+payload. Sharing `C:\Windows` and pointing at it does work, and Microsoft documents
+it as a repair source, but it is avoided here: that folder holds the `SAM`,
+`SECURITY` and `SYSTEM` hives and the machine key containers, and a share on it is
+a much larger exposure than the payload is worth.
 
 The path is validated before anything else happens, because a wrong one otherwise
 surfaces as `0x800F0906` in the middle of the feature step and reads like "no
 internet" rather than "that folder is not a source":
 
 ```
-  [ok]   Feature source: \\NDES-OLD\C$\Windows (running installation) - \\NDES-OLD\C$\Windows - the Windows folder is being used as the source
+  [ok]   Feature source: C:\NDESMigration\sxs (SxS folder) - C:\NDESMigration\sxs (312 cab file(s))
 ```
 
 ```
@@ -1101,13 +1116,11 @@ internet" rather than "that folder is not a source":
 
 Two things that catch people out, both from Microsoft's own guidance:
 
-- **Match the patch level.** If the new server has a newer cumulative update than
-  the source, the install can fail because the target needs updated files the
-  source does not have. Patch the source machine first, or use media at the same
-  level.
+- **Match the patch level.** If the target has a newer cumulative update than the
+  media, the install can fail because the target needs updated files the source does
+  not have. Use media at the same level or newer.
 - **RTM media only, not refresh media.** Refresh media has files removed, and the
   target may need them.
-
 ### Rotating the service account password
 
 WAS caches the app pool identity credential. Changing `svc_ndes`'s password

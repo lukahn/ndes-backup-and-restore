@@ -72,11 +72,12 @@
 
 .PARAMETER FeatureSource
     With -Restore: where to get feature payload from when this server cannot
-    download it. Accepts any of the shapes Windows does - a shared Windows folder
-    from a server that already has the features (\\SERVER\C$\Windows), an SxS
-    folder from installation media (D:\sources\sxs), a WIM with an image index
-    (wim:D:\sources\install.wim:2) or a mounted image. The first needs no export:
-    an existing NDES server can serve its own component store.
+    download it. Accepts any of the shapes Windows does - an SxS folder copied
+    from installation media (C:\NDESMigration\sxs, produced by
+    Export-NdesFeatureSource.ps1), the same folder on mounted media
+    (D:\sources\sxs), a WIM with an image index (wim:D:\sources\install.wim:2)
+    or a mounted image. A shared Windows folder also works, but is not
+    recommended: it exposes the SAM, SECURITY and SYSTEM hives.
 
 .PARAMETER CAConfig
     Override the CA configuration string (default: captured value).
@@ -2385,17 +2386,19 @@ function Test-FeatureSource {
         is, so a wrong path fails here with an explanation instead of deep inside
         servicing with an error that names none of the options.
 
-        Windows accepts these shapes, and only these:
+        Windows accepts these shapes:
 
           D:\sources\sxs                 an SxS folder from installation media
-          \\server\share\sxs             the same, over the network
+          \\server\share\sxs             the same, copied anywhere convenient
           wim:D:\sources\install.wim:2   a WIM, with the image index after the colon
           C:\mount\Windows               a mounted image
           \\SERVER\C$\Windows            a RUNNING installation
 
-        The last one is the useful one here: a server that already has NDES can
-        serve its own component store over a share, so no payload has to be
-        exported. Microsoft documents it as a repair source for exactly this.
+        The first two are what Export-NdesFeatureSource.ps1 produces and what this
+        is designed around. The last one also works and Microsoft documents it as a
+        repair source, but sharing a Windows folder exposes the SAM, SECURITY and
+        SYSTEM hives and the machine key containers, so it is recognised rather
+        than recommended.
     #>
     param([Parameter(Mandatory)][string]$Path)
 
@@ -2476,12 +2479,12 @@ function Get-FeatureSourceGuidance {
     #>
     return @(
         'A feature install that needs payload it cannot find fails with 0x800F0906, 0x800F081F or 0x800F0954.'
-        'Point -FeatureSource at any of these, all of which Windows accepts:'
-        '  \\NDES-OLD\C$\Windows           a server that already has the features (share C:\Windows)'
-        '  D:\sources\sxs                  the SxS folder on installation media'
-        '  wim:D:\sources\install.wim:2    a WIM, with the image index after the file name'
-        '  C:\mount\Windows                a mounted image'
-        'The first needs no export at all: an existing NDES server can serve its own component store.'
+        'Point -FeatureSource at any of these:'
+        '  C:\NDESMigration\sxs           an SxS folder copied from media (Export-NdesFeatureSource.ps1)'
+        '  D:\sources\sxs                 the same, straight off mounted installation media'
+        '  wim:D:\sources\install.wim:2   a WIM, with the image index after the file name'
+        '  C:\mount\Windows               a mounted image'
+        'Produce the first with: .\migration\Export-NdesFeatureSource.ps1 -IsoPath <iso> -Destination C:\NDESMigration\sxs'
         'The source must be at the same patch level as, or newer than, this server, or the install can fail on missing updated files.'
     )
 }
