@@ -79,6 +79,13 @@
     or a mounted image. A shared Windows folder also works, but is not
     recommended: it exposes the SAM, SECURITY and SYSTEM hives.
 
+.PARAMETER IsoPath
+    With -Restore: an ISO to mount and use as the feature source, so nothing has to
+    be mounted or copied by hand. Its sources\SxS is used if present; otherwise its
+    install.wim, with the image index matched to this server's edition. The media
+    must be the same Windows release as this server, and at the same patch level or
+    newer. Dismounted when the restore ends, whether it succeeded or not.
+
 .PARAMETER CAConfig
     Override the CA configuration string (default: captured value).
 
@@ -214,6 +221,12 @@ param(
     # Install-WindowsFeature and DISM when a required feature is missing.
     [Parameter(ParameterSetName = 'Restore')]
     [string]$FeatureSource,
+
+    # Mount this ISO and use its sources\SxS (or its install.wim) as the feature
+    # source, so no copy or manual mount is needed. Dismounted when the restore
+    # finishes, including when it fails.
+    [Parameter(ParameterSetName = 'Restore')]
+    [string]$IsoPath,
 
     [Parameter(ParameterSetName = 'Restore')]
     [switch]$SkipServerCertificate,
@@ -2469,6 +2482,85 @@ function Test-FeatureSource {
     return [pscustomobject]@{
         Ok = $false; Kind = 'unknown'
         Detail = ('{0} exists but looks like neither an SxS folder (no .cab files), a WIM, nor a Windows folder - point at sources\sxs from the installation media, or at the Windows folder of a server that already has the features' -f $raw)
+    }
+}
+
+function Mount-IsoFeatureSource {
+    <#
+        Mounts an ISO and works out the -FeatureSource value to use from it.
+
+        Returns the mounted image and the source path, so the caller can dismount
+        afterwards. The SxS folder is preferred - it is what servicing expects and
+        what the extraction helper copies. Media without it (some refreshed or
+        customised images drop sources\SxS) falls back to install.wim, where the
+        image index has to name an edition this server can use, so it is matched
+        against the running edition rather than guessed.
+    #>
+    param([Parameter(Mandatory)][string]$IsoPath)
+
+    $iso = (Resolve-Path -LiteralPath $IsoPath -ErrorAction Stop).Path
+    Write-Step ('Mounting {0}' -f $iso)
+
+    $image = Mount-DiskImage -ImagePath $iso -PassThru -ErrorAction Stop
+    $mounted = $false
+    try {
+        $volume = $image | Get-Volume -ErrorAction Stop
+        if (-not $volume -or -not $volume.DriveLetter) {
+            throw ("{0} mounted but has no drive letter, so its files cannot be read." -f $iso)
+        }
+        $root = ('{0}:\' -f $volume.DriveLetter)
+        $mounted = $true
+        Write-Info ('Mounted as {0}' -f $root) 'Ok'
+
+        $sxs = Join-Path $root 'sources\SxS'
+        if (Test-Path -LiteralPath $sxs) {
+            Write-Info ('Using {0} from the media' -f $sxs) 'Ok'
+            return [pscustomobject]@{ Image = $image; Source = $sxs; Mismatch = '' }
+        }
+
+        # No SxS: fall back to the WIM, at the index for this server's edition.
+        $wim = Join-Path $root 'sources\install.wim'
+        if (-not (Test-Path -LiteralPath $wim)) {
+            throw ("{0} carries neither sources\SxS nor sources\install.wim, so it cannot be used as a feature source." -f $iso)
+        }
+
+        $images = @(Get-WindowsImage -ImagePath $wim -ErrorAction Stop)
+        if ($images.Count -eq 0) { throw ("{0} contains no images." -f $wim) }
+
+        $edition = ''
+        try {
+            $edition = [string](Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction Stop).EditionID
+        }
+        catch { }
+
+        $index = 0
+        if ($edition) {
+            # EditionID is "ServerStandard" or "ServerDatacenter", while ImageName
+            # reads "Windows Server 2019 Standard". Only the last part is shared,
+            # so compare on that rather than on the whole string.
+            $suffix = $edition -replace '^(?i)server', ''
+            if ($suffix) {
+                $match = @($images | Where-Object { $_.ImageName -and $_.ImageName -match ('(?i)\b' + [regex]::Escape($suffix) + '\b') })
+                if ($match.Count -eq 1) { $index = [int]$match[0].ImageIndex }
+            }
+        }
+        if (-not $index -and $images.Count -eq 1) { $index = [int]$images[0].ImageIndex }
+        if (-not $index) {
+            $list = ($images | ForEach-Object { '{0}={1}' -f $_.ImageIndex, $_.ImageName }) -join '; '
+            throw ("{0} has no sources\SxS, and its install.wim holds several images so the index cannot be chosen for you ({1}). " +
+                'Extract instead with: .\migration\Export-NdesFeatureSource.ps1 -MediaPath {2} -Destination <folder>, or pass -FeatureSource wim:{3}:<index>.') -f `
+                $iso, $list, $root, $wim
+        }
+
+        $source = ('wim:{0}:{1}' -f $wim, $index)
+        Write-Info ('No sources\SxS on the media; using {0}' -f $source) 'Warn'
+        return [pscustomobject]@{ Image = $image; Source = $source; Mismatch = '' }
+    }
+    catch {
+        if ($mounted) {
+            try { Dismount-DiskImage -ImagePath $iso -ErrorAction Stop | Out-Null } catch { }
+        }
+        throw
     }
 }
 
@@ -5905,4 +5997,37 @@ function Test-NdesConfiguration {
 # ---------------------------------------------------------------------- main ---
 
 if ($Backup) { Invoke-Backup }
-elseif ($Restore) { Invoke-Restore }
+elseif ($Restore) {
+    # An ISO is mounted here rather than inside Invoke-Restore so the dismount
+    # happens for every exit path, including the early returns -Verify and
+    # -Preflight take and a thrown error. Those two change nothing, so the media
+    # is not mounted for them at all.
+    if ($IsoPath -and -not $Verify -and -not $Preflight) {
+        if ($FeatureSource) {
+            throw '-IsoPath and -FeatureSource both name a source. Use one: -IsoPath mounts the media for you, -FeatureSource points at media or a folder that is already available.'
+        }
+
+        $media = Mount-IsoFeatureSource -IsoPath $IsoPath
+        try {
+            $FeatureSource = $media.Source
+            Invoke-Restore
+        }
+        finally {
+            try {
+                Dismount-DiskImage -ImagePath $media.Image.ImagePath -ErrorAction Stop | Out-Null
+                Write-Info ('Dismounted {0}' -f $media.Image.ImagePath) 'Ok'
+            }
+            catch {
+                Write-Info ('Could not dismount {0}: {1}' -f $media.Image.ImagePath, $_.Exception.Message) 'Warn'
+                Write-Info ('Dismount it by hand: Dismount-DiskImage -ImagePath "{0}"' -f $media.Image.ImagePath) 'Warn'
+            }
+        }
+    }
+    elseif ($IsoPath) {
+        Write-Info ('-IsoPath is only used when features are installed, so it was ignored for this run.') 'Warn'
+        Invoke-Restore
+    }
+    else {
+        Invoke-Restore
+    }
+}

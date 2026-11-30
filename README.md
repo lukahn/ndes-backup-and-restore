@@ -1084,6 +1084,21 @@ The copy is roughly 300 MB and contains only `.cab` files and their manifests. M
 it however bundles are moved — a share, a USB disk, `robocopy`. `-MediaPath` takes a
 drive that is already mounted instead of an ISO.
 
+**Or let the restore mount the ISO itself**, so there is nothing to mount or copy by
+hand:
+
+```powershell
+.\migration\NDESMigration.ps1 -Restore -Path C:\NDESMigration\<bundle> `
+    -IsoPath D:\en_windows_server_2019.iso
+```
+
+It mounts the image, uses its `sources\SxS`, and dismounts when the run ends —
+including when it fails. Media without `sources\SxS` falls back to its
+`install.wim`, with the image index matched against this server's edition rather
+than guessed; if that cannot be resolved it stops and names the indices available.
+`-IsoPath` and `-FeatureSource` are mutually exclusive, and neither is used by
+`-Verify` or `-Preflight`, which change nothing.
+
 `-FeatureSource` accepts every shape Windows does:
 
 | Value | What it is |
