@@ -1065,6 +1065,21 @@ That distinction matters in practice: a restore failed at `-new` with `0x8007000
 for both the template name *and* its OID, on a template that `certutil -CATemplates`
 and the AD `msPKI-Cert-Template-OID` attribute both said existed.
 
+**It is submitted as SYSTEM, not as the operator.** `certreq` submits as whoever
+runs it, so an elevated request is recorded against your user account and the CA
+evaluates *your* permissions — while the RA certificates, enrolled with
+`Get-Certificate`, are machine context because that cmdlet derives it from the store
+path. A one-shot scheduled task running as SYSTEM borrows the machine's network
+identity (`HOST$`), which is how the Certificate Services Client enrols machine
+certificates. So the CA records the computer account, and the `Read + Enroll` the
+permission table asks for is the one on `NDES-Servers`, not one the human running
+the restore needs.
+
+If the task cannot be created — Task Scheduler locked down by policy — the restore
+says so and submits as you instead. That is still a working machine certificate (the
+key is in the machine store) but the CA records a user, so the template needs
+Enroll for that user too.
+
 ### A subject the CA overrides, or leaves empty
 
 A machine-capable template builds the subject from Active Directory, so the

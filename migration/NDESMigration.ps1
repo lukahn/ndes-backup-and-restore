@@ -644,9 +644,39 @@ function Invoke-AppCmd {
     return ($output | Out-String)
 }
 
+function Invoke-NativeCapture {
+    <#
+        Runs a native tool and returns its exit code and both output streams as text.
+
+        A plain "& tool 2>&1" is not enough here: this script sets
+        $ErrorActionPreference = 'Stop', which turns every line a native tool writes
+        to stderr into a terminating error - and certreq and schtasks both report
+        ordinary failures there. The output has to be captured and read, not thrown,
+        which is the difference between a diagnosable message and a stack trace
+        naming the command.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string[]]$Arguments
+    )
+
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        # ".Exception.Message" for an error record, not Out-String and not "$_": a
+        # native tool's stderr arrives as a RemoteException whose string form adds
+        # the calling line, the category and the exception type name, burying the
+        # one line from the tool that matters.
+        $lines = @((& $FilePath @Arguments 2>&1) | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" }
+            })
+        return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = (($lines -join "`n").Trim()) }
+    }
+    finally { $ErrorActionPreference = $previous }
+}
+
 function Get-AppCmdXml {
     param([Parameter(Mandatory)][string[]]$Arguments)
-
     $text = Invoke-AppCmd -Arguments ($Arguments + '/xml') -IgnoreExitCode
     if ([string]::IsNullOrWhiteSpace($text)) { return $null }
     $start = $text.IndexOf('<')
@@ -4240,15 +4270,16 @@ RequestType = PKCS10
         #    resolution, so the template's user/computer capability is not consulted
         #    here - only the CA decides that, at submit.
         # -q matters: without it certreq raises a modal dialog and blocks.
-        $certreqOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
-            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $LASTEXITCODE, $certreqOutput, $infPath)
+        $newRequest = Invoke-NativeCapture -FilePath $certreq -Arguments @('-new', '-q', $infPath, $reqPath)
+        if ($newRequest.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
+            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $newRequest.ExitCode, $newRequest.Output, $infPath)
         }
 
         # 2. submit the CSR and write the issued certificate to a file. Done as the
         #    service account when supplied, so the CA attributes the request to it.
         #    Writing a file (rather than installing) means that account needs no
         #    local administrator rights.
+        $submitOutput = ''
         if ($Credential) {
             $userName = $Credential.UserName
             try {
@@ -4266,18 +4297,19 @@ RequestType = PKCS10
             $exit = $process.ExitCode
         }
         else {
-            $null = & $certreq -q -submit -config $CAConfig -attrib $templateAttrib $reqPath $cerPath 2>&1
-            $exit = $LASTEXITCODE
+            $submitted = Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-submit', '-config', $CAConfig, '-attrib', $templateAttrib, $reqPath, $cerPath)
+            $submitOutput = $submitted.Output
+            $exit = $submitted.ExitCode
         }
         if ($exit -ne 0 -or -not (Test-Path -LiteralPath $cerPath)) {
-            throw ("The CA did not accept the request for template '{0}' on {1} (exit {2}) as {3}. Check the template is published on the CA and that account has Read and Enroll on it." -f `
-                    $Template, $CAConfig, $exit, $(if ($Credential) { $Credential.UserName } else { 'the current user' }))
+            throw ("The CA did not accept the request for template '{0}' on {1} (exit {2}) as {3}. Check the template is published on the CA and that account has Read and Enroll on it.`n  {4}" -f `
+                    $Template, $CAConfig, $exit, $(if ($Credential) { $Credential.UserName } else { 'the current user' }), $submitOutput)
         }
 
         # 3. install it into the machine store, binding to the key made in step 1.
-        $null = & $certreq -machine -q -accept $cerPath 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw ("certreq -accept failed for template '{0}' (exit {1})." -f $Template, $LASTEXITCODE)
+        $accept = Invoke-NativeCapture -FilePath $certreq -Arguments @('-machine', '-q', '-accept', $cerPath)
+        if ($accept.ExitCode -ne 0) {
+            throw ("certreq -accept failed for template '{0}' (exit {1}).`n  {2}" -f $Template, $accept.ExitCode, $accept.Output)
         }
     }
     finally {
@@ -5060,6 +5092,74 @@ function Install-NdesRaCertificates {
     }
 }
 
+function Invoke-CertReqAsMachine {
+    <#
+        Runs certreq as SYSTEM, which on the network is the computer account.
+
+        certreq submits as whoever runs it, so an elevated operator's request is
+        recorded against their user account and the CA evaluates THOSE permissions -
+        while the RA certificates, enrolled with Get-Certificate, are machine
+        context because that cmdlet derives the context from the store path. SYSTEM's
+        network identity is HOST$, and running under SYSTEM is how the Certificate
+        Services Client enrols machine certificates, so a one-shot task is the
+        supported way to borrow that identity.
+
+        Returns $null when the task cannot be created, so the caller can fall back
+        and say so rather than silently changing who the CA sees.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Arguments,
+        [Parameter(Mandatory)][string]$WorkRoot
+    )
+
+    $outPath = Join-Path $WorkRoot 'certreq-machine.out'
+    $exitPath = Join-Path $WorkRoot 'certreq-machine.exit'
+    $wrapper = Join-Path $WorkRoot 'certreq-machine.cmd'
+    $taskName = 'NDESMigration-certreq'
+
+    foreach ($file in @($outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+
+    $body = @(
+        '@echo off'
+        ('"{0}" {1} > "{2}" 2>&1' -f $script:CertReq, $Arguments, $outPath)
+        ('echo %ERRORLEVEL%> "{0}"' -f $exitPath)
+    ) -join "`r`n"
+    Set-Content -LiteralPath $wrapper -Value $body -Encoding ASCII
+
+    # /st in the future: with a past time schtasks warns that the task may not run,
+    # which is noise for a task started by hand a moment later.
+    $startTime = (Get-Date).AddMinutes(10).ToString('HH:mm')
+    $create = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @(
+        '/create', '/tn', $taskName, '/tr', ('"{0}"' -f $wrapper), '/sc', 'once', '/st', $startTime,
+        '/ru', 'SYSTEM', '/rl', 'HIGHEST', '/f')
+    if ($create.ExitCode -ne 0) {
+        Write-Info ("No SYSTEM task could be created ({0}), so certreq runs as you and the CA records your account rather than the computer's. The certificate is still a machine certificate, in the machine store." -f $create.Output) 'Warn'
+        Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue
+        return $null
+    }
+
+    try {
+        $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/run', '/tn', $taskName)
+        $deadline = (Get-Date).AddSeconds(180)
+        while (-not (Test-Path -LiteralPath $exitPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 400 }
+        if (-not (Test-Path -LiteralPath $exitPath)) {
+            throw ('The SYSTEM task did not finish within 180 seconds. Check Task Scheduler for "{0}".' -f $taskName)
+        }
+
+        $exitCode = 0
+        $raw = (Get-Content -LiteralPath $exitPath -Raw).Trim()
+        if (-not [int]::TryParse($raw, [ref]$exitCode)) {
+            throw ('The SYSTEM task left no exit code (found "{0}").' -f $raw)
+        }
+        $output = if (Test-Path -LiteralPath $outPath) { (Get-Content -LiteralPath $outPath -Raw).Trim() } else { '' }
+        return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
+    }
+    finally {
+        $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/delete', '/tn', $taskName, '/f')
+        foreach ($file in @($wrapper, $outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Request-NdesServerCertificate {
     <#
         Creates the key in the machine store, submits the CSR to the CA, and - if
@@ -5135,23 +5235,36 @@ RequestType = PKCS10
 _continue_ = "dns=$DnsName&"
 "@
         Set-Content -LiteralPath $infPath -Value $inf -Encoding ASCII
-        $newOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
-            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $LASTEXITCODE, $newOutput, $infPath)
+        $new = Invoke-NativeCapture -FilePath $certreq -Arguments @('-new', '-q', $infPath, $reqPath)
+        if ($new.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
+            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $new.ExitCode, $new.Output, $infPath)
         }
 
-        # 2. submit, naming the template here. Whether the CA issued it is decided
-        #    by the presence of the certificate file or a request ID, not by the
-        #    exit code: certreq reports a pending request as a failure on some
-        #    builds and as success on others.
+        # 2. submit, naming the template here, and doing it as SYSTEM so the CA sees
+        #    the computer account - the identity the RA certificates are enrolled
+        #    with, and the one the template's ACL is expected to grant. Whether the
+        #    CA issued it is decided by the presence of the certificate file or a
+        #    request ID, not by the exit code: certreq reports a pending request as a
+        #    failure on some builds and as success on others.
         $submitOutput = ''
         $submitExit = 0
         $requestId = $null
         foreach ($templateRef in $templateRefs) {
             Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
-            $submitOutput = (& $certreq -q -submit -config $CAConfig -attrib ('CertificateTemplate:{0}' -f $templateRef) `
-                    $reqPath $cerPath 2>&1 | Out-String).Trim()
-            $submitExit = $LASTEXITCODE
+            $attrib = 'CertificateTemplate:{0}' -f $templateRef
+            $argumentString = '-q -submit -config "{0}" -attrib "{1}" "{2}" "{3}"' -f $CAConfig, $attrib, $reqPath, $cerPath
+
+            $asMachine = Invoke-CertReqAsMachine -Arguments $argumentString -WorkRoot $workRoot
+            if ($asMachine) {
+                $submitOutput = $asMachine.Output
+                $submitExit = $asMachine.ExitCode
+            }
+            else {
+                $fallback = Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-submit', '-config', $CAConfig, '-attrib', $attrib, $reqPath, $cerPath)
+                $submitOutput = $fallback.Output
+                $submitExit = $fallback.ExitCode
+            }
+
             $requestId = $null
             if ($submitOutput -match '(?im)^\s*RequestId:\s*(\d+)') { $requestId = $Matches[1] }
             if ((Test-Path -LiteralPath $cerPath) -or $requestId) { break }
@@ -5172,11 +5285,17 @@ _continue_ = "dns=$DnsName&"
             if ($submitOutput) { Write-Info ('  ' + (($submitOutput -split "`n") | Select-Object -Last 1).Trim()) 'Warn' }
             Write-Info 'A template with CA certificate manager approval set stops here until somebody approves the request. Waiting.' 'Warn'
 
+            # Retrieval runs as this session's account, while the request belongs to
+            # the computer account. The CA's default security grants Read to
+            # authenticated users, so this works; if it does not, the last answer
+            # from certreq is carried into the failure below rather than lost.
+            $lastRetrieve = ''
             for ($round = 1; $round -le $Rounds; $round++) {
                 Write-Trace ('Waiting for request {0} (round {1} of {2}, every {3}s)' -f $requestId, $round, $Rounds, $PollSeconds)
                 for ($i = 1; $i -le $PollAttempts; $i++) {
                     Start-Sleep -Seconds $PollSeconds
-                    $retrieveOutput = (& $certreq -q -retrieve -config $CAConfig $requestId $cerPath 2>&1 | Out-String).Trim()
+                    $retrieveOutput = (Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-retrieve', '-config', $CAConfig, $requestId, $cerPath)).Output
+                    if ($retrieveOutput) { $lastRetrieve = $retrieveOutput }
                     if ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0) { break }
                     # A denial will never become a certificate, so stop waiting for it.
                     if ($retrieveOutput -match '(?i)denied|rejected') {
@@ -5195,16 +5314,16 @@ _continue_ = "dns=$DnsName&"
             }
 
             if (-not ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0)) {
-                throw ("Certificate request {0} is still pending after {1} second(s) of waiting and a manual check, so there is no certificate to bind. Approve it in Certification Authority under Pending Requests and re-run, or remove the approval requirement from template '{2}'." -f `
-                        $requestId, (($PollAttempts * $PollSeconds) * $Rounds), $Template)
+                throw ("Certificate request {0} is still pending after {1} second(s) of waiting and a manual check, so there is no certificate to bind. Approve it in Certification Authority under Pending Requests and re-run, or remove the approval requirement from template '{2}'.`n  Last answer from the CA: {3}" -f `
+                        $requestId, (($PollAttempts * $PollSeconds) * $Rounds), $Template, $(if ($lastRetrieve) { $lastRetrieve } else { 'none' }))
             }
             Write-Info ("Request {0} was issued" -f $requestId) 'Ok'
         }
 
         # 4. install it into the machine store, binding to the key made in step 1.
-        $null = & $certreq -machine -q -accept $cerPath 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw ("certreq -accept failed for template '{0}' (exit {1})." -f $Template, $LASTEXITCODE)
+        $accept = Invoke-NativeCapture -FilePath $certreq -Arguments @('-machine', '-q', '-accept', $cerPath)
+        if ($accept.ExitCode -ne 0) {
+            throw ("certreq -accept failed for template '{0}' (exit {1}).`n  {2}" -f $Template, $accept.ExitCode, $accept.Output)
         }
 
         # The thumbprint identifies it whatever subject the CA actually used, which
