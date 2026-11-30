@@ -5123,7 +5123,11 @@ function Invoke-CertReqAsMachine {
     $outPath = Join-Path $WorkRoot 'certreq-machine.out'
     $exitPath = Join-Path $WorkRoot 'certreq-machine.exit'
     $wrapper = Join-Path $WorkRoot 'certreq-machine.cmd'
-    $taskName = 'NDESMigration-certreq'
+    # Unique per invocation: a task recreated with /f keeps the previous run's
+    # LastTaskResult, so a stale 0 makes a task that has not started yet look
+    # finished - and its "result" would be the previous run's. A distinct name also
+    # means a run cannot collide with one left behind by an earlier failure.
+    $taskName = 'NDESMigration-certreq-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
 
     foreach ($file in @($outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
@@ -5151,6 +5155,7 @@ function Invoke-CertReqAsMachine {
         return $null
     }
 
+    $completed = $false
     try {
         # Task Scheduler is the source of truth for "did it finish, and with what".
         # The wrapper's last line is not: if the task is cut short it never runs, and
@@ -5170,45 +5175,50 @@ function Invoke-CertReqAsMachine {
 
         $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/run', '/tn', $taskName)
 
+        # LastTaskResult is what says whether the task has finished: 0x41301 (267009)
+        # while it is running, 0x41303 (267011) before it has ever run, and its real
+        # exit code once it ends. LastRunTime is NOT the signal - the scheduler stamps
+        # it when the task starts, so treating it as "finished" reads the result of a
+        # run that is still in progress.
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        $seenRunning = $false
-        while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 400
+        $finished = $false
+        while ($true) {
             if ($folder) {
                 # Re-fetched each time, not refreshed: IRegisteredTask exposes no
-                # Refresh method, so a held reference would report the state as it
-                # was when it was taken. 4 = TASK_STATE_RUNNING, and a task that has
-                # never run reports 1999-11-30 as its last run time.
+                # Refresh method, so a held reference reports the state as it was
+                # when it was taken.
                 $task = $folder.GetTask($taskName)
-                if ($task.State -eq 4) { $seenRunning = $true; continue }
-                if ($seenRunning -or $task.LastRunTime.Year -gt 2000) { break }
+                $result = [int]$task.LastTaskResult
+                if ($result -ne 267009 -and $result -ne 267011) { $finished = $true; break }
             }
-            elseif (Test-Path -LiteralPath $exitPath) { break }
+            elseif (Test-Path -LiteralPath $exitPath) { $finished = $true; break }
+
+            if ((Get-Date) -ge $deadline) { break }
+            Start-Sleep -Milliseconds 400
         }
         if ($folder) { $task = $folder.GetTask($taskName) }
 
-        if ($task -and -not ($seenRunning -or $task.LastRunTime.Year -gt 2000)) {
-            throw ('The SYSTEM task did not run within {0} seconds (last result {1}, state {2}). Check Task Scheduler for "{3}".' -f `
-                    $TimeoutSeconds, $task.LastTaskResult, $task.State, $taskName)
-        }
-        if (-not $task -and -not (Test-Path -LiteralPath $exitPath)) {
-            throw ('The SYSTEM task did not finish within {0} seconds, and Task Scheduler could not be queried either. Check "{1}".' -f $TimeoutSeconds, $taskName)
-        }
-
-        $exitCode = $null
-        if ($task) { $exitCode = [int]$task.LastTaskResult }
-
-        # Read the tool's own output before anything can throw: it is the only place
-        # the CA's answer exists, and the files are cleaned up on the way out.
-        # Get-Content -Raw returns $null for an empty file, and certreq prints
-        # nothing at all when it succeeds - so an empty .out is the normal case, not
-        # a failure.
+        # Read the tool's own output first: it is the only place the CA's answer
+        # exists, every failure below should quote it, and the files are cleaned up on
+        # the way out. Get-Content -Raw returns $null for an empty file, and certreq
+        # prints nothing at all when it succeeds - so an empty .out is the normal
+        # case, not a failure.
         $output = ''
         if (Test-Path -LiteralPath $outPath) {
             $content = Get-Content -LiteralPath $outPath -Raw -ErrorAction SilentlyContinue
             if ($null -ne $content) { $output = $content.Trim() }
         }
         $said = if ($output) { $output -replace "`r?`n", ' | ' } else { 'no output' }
+
+        if (-not $finished) {
+            $detail = if ($task) { 'state {0}, last result {1} ({2})' -f $task.State, $task.LastTaskResult, $(if ([int]$task.LastTaskResult -eq 267009) { 'still running' } else { 'not started' }) }
+            else { 'Task Scheduler could not be queried' }
+            throw ('The SYSTEM task had not finished after {0} seconds ({1}).`n  certreq said: {2}`n  Check Task Scheduler for "{3}".' -f `
+                    $TimeoutSeconds, $detail, $said, $taskName)
+        }
+
+        $exitCode = $null
+        if ($task) { $exitCode = [int]$task.LastTaskResult }
 
         if ($null -eq $exitCode) {
             $content = Get-Content -LiteralPath $exitPath -Raw -ErrorAction SilentlyContinue
@@ -5220,6 +5230,7 @@ function Invoke-CertReqAsMachine {
                 # certificate the CA has already issued.
                 if ($ResultPath -and (Test-Path -LiteralPath $ResultPath) -and (Get-Item -LiteralPath $ResultPath).Length -gt 0) {
                     Write-Info ('The SYSTEM task left no exit code, but {0} was written, so the CA accepted the request.' -f (Split-Path -Leaf $ResultPath)) 'Warn'
+                    $completed = $true
                     return [pscustomobject]@{ ExitCode = 0; Output = $output }
                 }
                 throw ('The SYSTEM task left no exit code ({0} is empty or unreadable) and Task Scheduler could not be queried, so its result is unknown.`n  certreq said: {1}`n  Check "{2}".' -f `
@@ -5232,11 +5243,29 @@ function Invoke-CertReqAsMachine {
             throw ('The SYSTEM task never started (0x41303 SCHED_S_TASK_HAS_NOT_RUN). Check Task Scheduler for "{0}".' -f $taskName)
         }
 
+        $completed = $true
         return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
     }
     finally {
         $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/delete', '/tn', $taskName, '/f')
-        foreach ($file in @($wrapper, $outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        if ($completed) {
+            # The task's process can hold the redirect target for a moment after the
+            # scheduler reports the run finished, so this is retried rather than left
+            # to -ErrorAction. Anything left is cleared at the start of the next run.
+            foreach ($file in @($wrapper, $outPath, $exitPath)) {
+                for ($try = 0; $try -lt 5; $try++) {
+                    if (-not (Test-Path -LiteralPath $file)) { break }
+                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                    if (Test-Path -LiteralPath $file) { Start-Sleep -Milliseconds 400 }
+                }
+            }
+        }
+        else {
+            # Kept on failure: the wrapper is the exact command line that ran, and
+            # the .out is the only copy of what the tool said. Each run clears them
+            # at the start, so nothing goes stale.
+            Write-Info ('Left the task files in place for inspection: {0}' -f $wrapper) 'Warn'
+        }
     }
 }
 
