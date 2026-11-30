@@ -1089,8 +1089,12 @@ CA has not been asked anything. A rejected attempt is reported with the CA's own
 words for each template reference tried (name, then V2 OID).
 
 `certreq` prints **nothing** when it succeeds, so an empty response from the task is
-success, not silence — the exit code is what is read, and the issued certificate is
-proof enough if the exit code cannot be read.
+success, not silence — the issued certificate is proof enough if nothing else is
+readable. Completion and the exit code come from Task Scheduler itself
+(`LastTaskResult`), not from the wrapper's last line: a task cut short never runs
+that line, and an empty file left by an earlier attempt made a still-running task
+look finished. The wrapper records the code before it echoes it, because `echo`
+resets `ERRORLEVEL` to 0 — otherwise every failure would report success.
 
 ### A subject the CA overrides, or leaves empty
 

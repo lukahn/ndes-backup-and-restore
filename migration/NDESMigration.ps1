@@ -5127,10 +5127,15 @@ function Invoke-CertReqAsMachine {
 
     foreach ($file in @($outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
+    # The exit code is captured before the echo: `echo` resets ERRORLEVEL to 0, so a
+    # bare "echo %ERRORLEVEL%> file" records the success of the echo, not of certreq,
+    # and the task's own last result would be 0 for every failure.
     $body = @(
         '@echo off'
         ('"{0}" {1} > "{2}" 2>&1' -f $script:CertReq, $Arguments, $outPath)
-        ('echo %ERRORLEVEL%> "{0}"' -f $exitPath)
+        'set "RC=%ERRORLEVEL%"'
+        ('echo %RC%> "{0}"' -f $exitPath)
+        'exit /b %RC%'
     ) -join "`r`n"
     Set-Content -LiteralPath $wrapper -Value $body -Encoding ASCII
 
@@ -5147,43 +5152,86 @@ function Invoke-CertReqAsMachine {
     }
 
     try {
-        $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/run', '/tn', $taskName)
-        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        while (-not (Test-Path -LiteralPath $exitPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 400 }
-        if (-not (Test-Path -LiteralPath $exitPath)) {
-            throw ('The SYSTEM task did not finish within {0} seconds. Check Task Scheduler for "{1}".' -f $TimeoutSeconds, $taskName)
+        # Task Scheduler is the source of truth for "did it finish, and with what".
+        # The wrapper's last line is not: if the task is cut short it never runs, and
+        # an empty file left behind makes a still-running task look finished - which
+        # is exactly what "wrote no exit code" was reporting.
+        $service = $null
+        try { $service = New-Object -ComObject Schedule.Service; $service.Connect() } catch { }
+        $folder = $null
+        $task = $null
+        if ($service) {
+            try {
+                $folder = $service.GetFolder('\')
+                $task = $folder.GetTask($taskName)
+            }
+            catch { $folder = $null; $task = $null }
         }
 
+        $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/run', '/tn', $taskName)
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $seenRunning = $false
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 400
+            if ($folder) {
+                # Re-fetched each time, not refreshed: IRegisteredTask exposes no
+                # Refresh method, so a held reference would report the state as it
+                # was when it was taken. 4 = TASK_STATE_RUNNING, and a task that has
+                # never run reports 1999-11-30 as its last run time.
+                $task = $folder.GetTask($taskName)
+                if ($task.State -eq 4) { $seenRunning = $true; continue }
+                if ($seenRunning -or $task.LastRunTime.Year -gt 2000) { break }
+            }
+            elseif (Test-Path -LiteralPath $exitPath) { break }
+        }
+        if ($folder) { $task = $folder.GetTask($taskName) }
+
+        if ($task -and -not ($seenRunning -or $task.LastRunTime.Year -gt 2000)) {
+            throw ('The SYSTEM task did not run within {0} seconds (last result {1}, state {2}). Check Task Scheduler for "{3}".' -f `
+                    $TimeoutSeconds, $task.LastTaskResult, $task.State, $taskName)
+        }
+        if (-not $task -and -not (Test-Path -LiteralPath $exitPath)) {
+            throw ('The SYSTEM task did not finish within {0} seconds, and Task Scheduler could not be queried either. Check "{1}".' -f $TimeoutSeconds, $taskName)
+        }
+
+        $exitCode = $null
+        if ($task) { $exitCode = [int]$task.LastTaskResult }
+
+        # Read the tool's own output before anything can throw: it is the only place
+        # the CA's answer exists, and the files are cleaned up on the way out.
         # Get-Content -Raw returns $null for an empty file, and certreq prints
         # nothing at all when it succeeds - so an empty .out is the normal case, not
-        # a failure. Reading it without this guard throws "You cannot call a method
-        # on a null-valued expression", which names neither the file nor the reason.
-        $rawExit = ''
-        if (Test-Path -LiteralPath $exitPath) {
-            $content = Get-Content -LiteralPath $exitPath -Raw -ErrorAction SilentlyContinue
-            if ($null -ne $content) { $rawExit = $content.Trim() }
-        }
-        if (-not $rawExit) {
-            # The certificate landing is proof enough: the exit code is a convenience,
-            # not the result. This is also the failure that reads worst - the request
-            # has been accepted, so failing here would strand an issued certificate.
-            if ($ResultPath -and (Test-Path -LiteralPath $ResultPath) -and (Get-Item -LiteralPath $ResultPath).Length -gt 0) {
-                Write-Info ('The SYSTEM task left no exit code, but {0} was written, so the CA accepted the request.' -f (Split-Path -Leaf $ResultPath)) 'Warn'
-                return [pscustomobject]@{ ExitCode = 0; Output = '' }
-            }
-            throw ('The SYSTEM task wrote no exit code to {0}, so its result is unknown. Check Task Scheduler history for "{1}".' -f $exitPath, $taskName)
-        }
-
-        $exitCode = 0
-        if (-not [int]::TryParse($rawExit, [ref]$exitCode)) {
-            throw ('The SYSTEM task left no usable exit code (found "{0}").' -f $rawExit)
-        }
-
+        # a failure.
         $output = ''
         if (Test-Path -LiteralPath $outPath) {
             $content = Get-Content -LiteralPath $outPath -Raw -ErrorAction SilentlyContinue
             if ($null -ne $content) { $output = $content.Trim() }
         }
+        $said = if ($output) { $output -replace "`r?`n", ' | ' } else { 'no output' }
+
+        if ($null -eq $exitCode) {
+            $content = Get-Content -LiteralPath $exitPath -Raw -ErrorAction SilentlyContinue
+            $rawExit = if ($null -ne $content) { $content.Trim() } else { '' }
+            if ($rawExit -and [int]::TryParse($rawExit, [ref]$exitCode)) { }
+            else {
+                # The certificate landing is proof enough: the exit code is a
+                # convenience, not the result, and failing here would strand a
+                # certificate the CA has already issued.
+                if ($ResultPath -and (Test-Path -LiteralPath $ResultPath) -and (Get-Item -LiteralPath $ResultPath).Length -gt 0) {
+                    Write-Info ('The SYSTEM task left no exit code, but {0} was written, so the CA accepted the request.' -f (Split-Path -Leaf $ResultPath)) 'Warn'
+                    return [pscustomobject]@{ ExitCode = 0; Output = $output }
+                }
+                throw ('The SYSTEM task left no exit code ({0} is empty or unreadable) and Task Scheduler could not be queried, so its result is unknown.`n  certreq said: {1}`n  Check "{2}".' -f `
+                        $exitPath, $said, $taskName)
+            }
+        }
+
+        # 267011 is SCHED_S_TASK_HAS_NOT_RUN: the task was created but never started.
+        if ($exitCode -eq 267011) {
+            throw ('The SYSTEM task never started (0x41303 SCHED_S_TASK_HAS_NOT_RUN). Check Task Scheduler for "{0}".' -f $taskName)
+        }
+
         return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
     }
     finally {
