@@ -5111,7 +5111,13 @@ function Invoke-CertReqAsMachine {
     #>
     param(
         [Parameter(Mandatory)][string]$Arguments,
-        [Parameter(Mandatory)][string]$WorkRoot
+        [Parameter(Mandatory)][string]$WorkRoot,
+        # Optional: the file the command is expected to produce. If the exit code
+        # cannot be read but this exists, the command did its job.
+        [string]$ResultPath,
+        # How long to wait for the task to leave its exit code. Generous: the task
+        # has to start, and certreq itself can take a while to reach a CA.
+        [int]$TimeoutSeconds = 180
     )
 
     $outPath = Join-Path $WorkRoot 'certreq-machine.out'
@@ -5142,18 +5148,42 @@ function Invoke-CertReqAsMachine {
 
     try {
         $null = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @('/run', '/tn', $taskName)
-        $deadline = (Get-Date).AddSeconds(180)
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while (-not (Test-Path -LiteralPath $exitPath) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 400 }
         if (-not (Test-Path -LiteralPath $exitPath)) {
-            throw ('The SYSTEM task did not finish within 180 seconds. Check Task Scheduler for "{0}".' -f $taskName)
+            throw ('The SYSTEM task did not finish within {0} seconds. Check Task Scheduler for "{1}".' -f $TimeoutSeconds, $taskName)
+        }
+
+        # Get-Content -Raw returns $null for an empty file, and certreq prints
+        # nothing at all when it succeeds - so an empty .out is the normal case, not
+        # a failure. Reading it without this guard throws "You cannot call a method
+        # on a null-valued expression", which names neither the file nor the reason.
+        $rawExit = ''
+        if (Test-Path -LiteralPath $exitPath) {
+            $content = Get-Content -LiteralPath $exitPath -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $content) { $rawExit = $content.Trim() }
+        }
+        if (-not $rawExit) {
+            # The certificate landing is proof enough: the exit code is a convenience,
+            # not the result. This is also the failure that reads worst - the request
+            # has been accepted, so failing here would strand an issued certificate.
+            if ($ResultPath -and (Test-Path -LiteralPath $ResultPath) -and (Get-Item -LiteralPath $ResultPath).Length -gt 0) {
+                Write-Info ('The SYSTEM task left no exit code, but {0} was written, so the CA accepted the request.' -f (Split-Path -Leaf $ResultPath)) 'Warn'
+                return [pscustomobject]@{ ExitCode = 0; Output = '' }
+            }
+            throw ('The SYSTEM task wrote no exit code to {0}, so its result is unknown. Check Task Scheduler history for "{1}".' -f $exitPath, $taskName)
         }
 
         $exitCode = 0
-        $raw = (Get-Content -LiteralPath $exitPath -Raw).Trim()
-        if (-not [int]::TryParse($raw, [ref]$exitCode)) {
-            throw ('The SYSTEM task left no exit code (found "{0}").' -f $raw)
+        if (-not [int]::TryParse($rawExit, [ref]$exitCode)) {
+            throw ('The SYSTEM task left no usable exit code (found "{0}").' -f $rawExit)
         }
-        $output = if (Test-Path -LiteralPath $outPath) { (Get-Content -LiteralPath $outPath -Raw).Trim() } else { '' }
+
+        $output = ''
+        if (Test-Path -LiteralPath $outPath) {
+            $content = Get-Content -LiteralPath $outPath -Raw -ErrorAction SilentlyContinue
+            if ($null -ne $content) { $output = $content.Trim() }
+        }
         return [pscustomobject]@{ ExitCode = $exitCode; Output = $output }
     }
     finally {
@@ -5266,7 +5296,7 @@ _continue_ = "dns=$DnsName&"
             $attrib = 'CertificateTemplate:{0}' -f $templateRef
             $argumentString = '-q -submit -config "{0}" -attrib "{1}" "{2}" "{3}"' -f $CAConfig, $attrib, $reqPath, $cerPath
 
-            $asMachine = Invoke-CertReqAsMachine -Arguments $argumentString -WorkRoot $workRoot
+            $asMachine = Invoke-CertReqAsMachine -Arguments $argumentString -WorkRoot $workRoot -ResultPath $cerPath
             if ($asMachine) {
                 $submitOutput = $asMachine.Output
                 $submitExit = $asMachine.ExitCode

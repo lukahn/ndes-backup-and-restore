@@ -1088,6 +1088,10 @@ fails with `ERROR_FILE_EXISTS (0x80070050)` and looks like a CA rejection when t
 CA has not been asked anything. A rejected attempt is reported with the CA's own
 words for each template reference tried (name, then V2 OID).
 
+`certreq` prints **nothing** when it succeeds, so an empty response from the task is
+success, not silence — the exit code is what is read, and the issued certificate is
+proof enough if the exit code cannot be read.
+
 ### A subject the CA overrides, or leaves empty
 
 A machine-capable template builds the subject from Active Directory, so the
