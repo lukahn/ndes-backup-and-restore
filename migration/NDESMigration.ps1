@@ -5094,40 +5094,50 @@ function Install-NdesRaCertificates {
     }
 }
 
-function Invoke-CertReqAsMachine {
+function Invoke-AsSystem {
     <#
-        Runs certreq as SYSTEM, which on the network is the computer account.
+        Runs a command line as SYSTEM, which on the network is the computer account.
 
+        Needed because the requester identity is the process token and nothing else.
         certreq submits as whoever runs it, so an elevated operator's request is
         recorded against their user account and the CA evaluates THOSE permissions -
-        while the RA certificates, enrolled with Get-Certificate, are machine
-        context because that cmdlet derives the context from the store path. SYSTEM's
-        network identity is HOST$, and running under SYSTEM is how the Certificate
-        Services Client enrols machine certificates, so a one-shot task is the
-        supported way to borrow that identity.
+        while the RA certificates, enrolled with Get-Certificate, are machine context
+        because that cmdlet derives it from the store path. SYSTEM's network identity
+        is HOST$, and running under SYSTEM is how the Certificate Services Client
+        enrols machine certificates, so a one-shot task is the supported way to
+        borrow that identity.
 
-        Returns $null when the task cannot be created, so the caller can fall back
-        and say so rather than silently changing who the CA sees.
+        It is used for both halves of a pending request. Submitting as the machine and
+        then retrieving as the operator fails: reading a request belonging to another
+        principal needs CA read rights the operator does not have, and certreq reports
+        that as "Certificate not issued (Denied) ... Access is denied", which looks
+        like the CA refusing to issue when in fact it is refusing to answer.
+
+        Returns $null when the task cannot be created, so the caller can fall back and
+        say so rather than silently changing who the CA sees.
     #>
     param(
         [Parameter(Mandatory)][string]$Arguments,
         [Parameter(Mandatory)][string]$WorkRoot,
+        # Defaults to certreq; the same mechanism serves any command that needs the
+        # machine identity.
+        [string]$Executable = $script:CertReq,
         # Optional: the file the command is expected to produce. If the exit code
         # cannot be read but this exists, the command did its job.
         [string]$ResultPath,
-        # How long to wait for the task to leave its exit code. Generous: the task
-        # has to start, and certreq itself can take a while to reach a CA.
+        # How long to wait for the task to finish. Generous: the task has to start,
+        # and certreq itself can take a while to reach a CA.
         [int]$TimeoutSeconds = 180
     )
 
-    $outPath = Join-Path $WorkRoot 'certreq-machine.out'
-    $exitPath = Join-Path $WorkRoot 'certreq-machine.exit'
-    $wrapper = Join-Path $WorkRoot 'certreq-machine.cmd'
+    $outPath = Join-Path $WorkRoot 'assystem.out'
+    $exitPath = Join-Path $WorkRoot 'assystem.exit'
+    $wrapper = Join-Path $WorkRoot 'assystem.cmd'
     # Unique per invocation: a task recreated with /f keeps the previous run's
     # LastTaskResult, so a stale 0 makes a task that has not started yet look
     # finished - and its "result" would be the previous run's. A distinct name also
     # means a run cannot collide with one left behind by an earlier failure.
-    $taskName = 'NDESMigration-certreq-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $taskName = 'NDESMigration-assystem-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
 
     foreach ($file in @($outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
@@ -5136,7 +5146,7 @@ function Invoke-CertReqAsMachine {
     # and the task's own last result would be 0 for every failure.
     $body = @(
         '@echo off'
-        ('"{0}" {1} > "{2}" 2>&1' -f $script:CertReq, $Arguments, $outPath)
+        ('"{0}" {1} > "{2}" 2>&1' -f $Executable, $Arguments, $outPath)
         'set "RC=%ERRORLEVEL%"'
         ('echo %RC%> "{0}"' -f $exitPath)
         'exit /b %RC%'
@@ -5373,7 +5383,7 @@ _continue_ = "dns=$DnsName&"
             $attrib = 'CertificateTemplate:{0}' -f $templateRef
             $argumentString = '-q -submit -config "{0}" -attrib "{1}" "{2}" "{3}"' -f $CAConfig, $attrib, $reqPath, $cerPath
 
-            $asMachine = Invoke-CertReqAsMachine -Arguments $argumentString -WorkRoot $workRoot -ResultPath $cerPath
+            $asMachine = Invoke-AsSystem -Arguments $argumentString -WorkRoot $workRoot -ResultPath $cerPath
             if ($asMachine) {
                 $submitOutput = $asMachine.Output
                 $submitExit = $asMachine.ExitCode
@@ -5405,10 +5415,12 @@ _continue_ = "dns=$DnsName&"
             if ($submitOutput) { Write-Info ('  ' + (($submitOutput -split "`n") | Select-Object -Last 1).Trim()) 'Warn' }
             Write-Info 'A template with CA certificate manager approval set stops here until somebody approves the request. Waiting.' 'Warn'
 
-            # Retrieval runs as this session's account, while the request belongs to
-            # the computer account. The CA's default security grants Read to
-            # authenticated users, so this works; if it does not, the last answer
-            # from certreq is carried into the failure below rather than lost.
+            # Retrieval runs as SYSTEM too, for the same reason submission does. The
+            # request belongs to the computer account, and reading one that belongs to
+            # another principal needs CA read rights the operator does not have -
+            # certreq then reports "Certificate not issued (Denied) ... Access is
+            # denied", which reads like the CA refusing to issue when it is refusing
+            # to answer.
             $lastRetrieve = ''
             for ($round = 1; $round -le $Rounds; $round++) {
                 Write-Trace ('Waiting for request {0} (round {1} of {2}, every {3}s)' -f $requestId, $round, $Rounds, $PollSeconds)
@@ -5417,13 +5429,26 @@ _continue_ = "dns=$DnsName&"
                     # -f and a clean target: a failed retrieve can leave an empty
                     # file, and the next one would stop to ask about overwriting it.
                     Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
-                    $retrieveOutput = (Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-retrieve', '-f', '-config', $CAConfig, $requestId, $cerPath)).Output
+                    $retrieveArgs = '-q -retrieve -f -config "{0}" {1} "{2}"' -f $CAConfig, $requestId, $cerPath
+                    $asMachineRetrieve = Invoke-AsSystem -Executable $certreq -Arguments $retrieveArgs -WorkRoot $workRoot -ResultPath $cerPath -TimeoutSeconds 60
+                    if ($asMachineRetrieve) { $retrieveOutput = $asMachineRetrieve.Output }
+                    else {
+                        # No task, so this is the operator's token: expect the CA to
+                        # refuse, and say which of the two happened.
+                        $retrieveOutput = (Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-retrieve', '-f', '-config', $CAConfig, $requestId, $cerPath)).Output
+                    }
                     if ($retrieveOutput) { $lastRetrieve = $retrieveOutput }
                     if ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0) { break }
-                    # A denial will never become a certificate, so stop waiting for it.
-                    if ($retrieveOutput -match '(?i)denied|rejected') {
+
+                    # Reading somebody else's request is a permission problem, not a
+                    # decision about the certificate: never report it as a denial.
+                    if ($retrieveOutput -match '0x80070005|Access is denied') {
+                        throw ("Request {0} exists on {1}, but it could not be read ({2}). That is a read-permission answer, not a decision about the certificate - the request may still be pending or issued. Retrieval runs as SYSTEM for this reason; if no SYSTEM task can be created, run -Restore from an account with Read on the CA." -f `
+                                $requestId, $CAConfig, (($retrieveOutput -replace "`r?`n", ' | ').TrimEnd('.')))
+                    }
+                    if ($retrieveOutput -match '(?i)\bdenied\b|\brejected\b') {
                         throw ("Certificate request {0} was denied by the CA ({1}). Fix the template or its permissions and re-run -Restore." -f `
-                                $requestId, $retrieveOutput.TrimEnd('.'))
+                                $requestId, (($retrieveOutput -replace "`r?`n", ' | ').TrimEnd('.')))
                     }
                     Write-Trace ('  still pending after {0}s' -f ($i * $PollSeconds))
                 }

@@ -1096,6 +1096,38 @@ that line, and an empty file left by an earlier attempt made a still-running tas
 look finished. The wrapper records the code before it echoes it, because `echo`
 resets `ERRORLEVEL` to 0 — otherwise every failure would report success.
 
+**Retrieval runs as SYSTEM too.** A request submitted by the computer account belongs
+to it, and reading another principal's request needs CA read rights the operator does
+not have. certreq reports that refusal as *"Certificate not issued (Denied) … Access
+is denied 0x80070005"*, which reads like the CA rejecting the certificate when it is
+only refusing to answer — so that message is reported as a read-permission problem and
+never as a denial.
+
+### Renewal: what has to be true for it to be automatic
+
+The server certificate is an ordinary machine certificate, renewed by the Certificate
+Services Client at about 80% of its lifetime — **but only if the template allows it**.
+Being *issued* is not the same as being *renewable*: a certificate enrolled by a
+script is still whatever the template says it is.
+
+For renewal to happen without anyone touching it:
+
+1. **No CA certificate manager approval** on the template. Approval parks every
+   renewal too, so it pends until somebody approves it in `certsrv.msc`.
+2. **The subject must come from Active Directory**, not from the request. A template
+   whose Subject Name tab says *Supply in the request* cannot be auto-enrolled at
+   all — the client has no way to supply a name at renewal time. Build from AD (with
+   `DNS name` in the alternative subject name so the SAN still lands) is the shape
+   that renews.
+3. **Autoenroll**, not just Enroll, for the computer account on the template.
+4. A **Certificate Services Client – Certificate Enrollment** policy (auto-enrolment)
+   applied to the NDES server, with the template published on the CA.
+
+With manager approval on — the state this restore ran into — renewal is manual: the
+renewal request sits in Pending Requests until it is approved, and if nobody notices,
+HTTPS on the NDES server stops working when the certificate expires. If the template
+must keep approval for policy reasons, treat the expiry date as a calendar item.
+
 ### A subject the CA overrides, or leaves empty
 
 A machine-capable template builds the subject from Active Directory, so the
@@ -1188,6 +1220,8 @@ build down and removing grants until it broke, so each row is load-bearing.
 | Whoever asks for a challenge password | the same device template | **Read + Enroll** | `mscep_admin` refuses to mint: *"cannot provide its password because the user does not have Enroll permissions…"* |
 | The operator running the restore | local `Administrators` on the NDES server | (membership) | the restore cannot write the app pool, registry or bindings |
 | The operator running the restore | `servicePrincipalName` on the gMSA | delegated write | the SPN step is skipped, and Kerberos falls back to NTLM |
+| **The operator** (not the computer account) | **the CA** → Security | **Issue and manage certificates** | a request the template parks for approval cannot be approved, and every rebuild stops waiting for it. *Manage CA* is not needed for this — that is CA administration (renewing the CA certificate, changing the policy module) |
+| The computer account | the CA | **Read** (in the default ACL) | the CA refuses to answer for the request the machine submitted: `Certificate not issued (Denied) … Access is denied 0x80070005`. Only bites if the CA ACL has been tightened |
 
 #### Two checks, two identities, one template
 
