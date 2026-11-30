@@ -618,9 +618,37 @@ So the SPN is registered from outside, as whoever runs the restore:
   server certificate is issued for, so the two cannot disagree.
 - It is added with `Set-ADServiceAccount`, not `setspn.exe`, and **checked for
   duplicates first**: an SPN present on two accounts breaks Kerberos for both,
-  and the AD cmdlets have no `-S` equivalent to catch that. If the name is
-  already on another object the restore says which one and skips it.
-- Already registered → reported and skipped, so re-running is safe.
+  and the AD cmdlets have no `-S` equivalent to catch that.
+- A conflict reports the object holding the name, every SPN already on it with the
+  conflicting one marked, and the command that frees it — because knowing the name
+  is taken is not the same as knowing what is there:
+
+```
+[warn] SPN HTTP/ndes.contoso.com is already registered on another object, so it was not added - a duplicate SPN breaks Kerberos for both accounts.
+[warn]   held by: NDES (computer)
+[warn]            CN=NDES,CN=Computers,DC=contoso,DC=com
+[warn]   that object already has (5 value(s)):
+[warn]     HOST/NDES
+[warn]     HOST/ndes.contoso.com
+[warn]     http/ndes.contoso.com   <-- the conflicting name
+[warn]     RestrictedKrbHost/NDES
+[warn]     WSMAN/NDES.contoso.com
+[warn]   to free the name:  setspn -D HTTP/ndes.contoso.com NDES
+[warn]   or use a name only this server answers on, and pass it with -Spn.
+```
+
+- Already registered → reported, with the account's current list, so re-running is
+  safe and you can see what is there:
+
+```
+[ok]   SPN already registered: HTTP/ndes.contoso.com
+         current SPNs on CONTOSO\svc_ndes$ (2 value(s)):
+           HTTP/alias.contoso.com
+           HTTP/ndes.contoso.com
+```
+
+- A failed write prints the account's list unchanged, so a partial or rejected write
+  is visible rather than inferred.
 - Reached through a CNAME or load balancer? Add those names yourself:
 
 ```powershell

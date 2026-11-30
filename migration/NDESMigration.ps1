@@ -4161,6 +4161,39 @@ function Test-GmsaReady {
     }
 }
 
+function Write-SpnList {
+    <#
+        Prints a servicePrincipalName list with an optional marker on the entry
+        that matters.
+
+        An SPN conflict is only actionable if you can see what is already there -
+        the account holding it, and every name on it - because the fix is to remove
+        one specific value from one specific object.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Label,
+        [AllowEmptyCollection()][string[]]$Values = @(),
+        [string]$Highlight = '',
+        [ValidateSet('Ok', 'Warn', 'Info')][string]$Level = 'Info',
+        [int]$Limit = 20
+    )
+
+    $list = @($Values | Where-Object { $_ } | Sort-Object)
+    if ($list.Count -eq 0) {
+        Write-Info ("  {0}: none" -f $Label) $Level
+        return
+    }
+
+    Write-Info ("  {0} ({1} value(s)):" -f $Label, $list.Count) $Level
+    foreach ($value in ($list | Select-Object -First $Limit)) {
+        $marker = if ($Highlight -and $value -eq $Highlight) { '   <-- the conflicting name' } else { '' }
+        Write-Info ("    {0}{1}" -f $value, $marker) $Level
+    }
+    if ($list.Count -gt $Limit) {
+        Write-Info ("    ... and {0} more" -f ($list.Count - $Limit)) $Level
+    }
+}
+
 function Register-NdesGmsaSpn {
     <#
         Registers HTTP/<name> on the gMSA, so Kerberos works for the site.
@@ -4209,20 +4242,38 @@ function Register-NdesGmsaSpn {
         # for that name and gets whichever account the KDC picks.
         $elsewhere = @()
         try {
-            $elsewhere = @(Get-ADObject -Filter ("servicePrincipalName -eq '{0}'" -f $entry) -Properties servicePrincipalName -ErrorAction Stop |
+            $elsewhere = @(Get-ADObject -Filter ("servicePrincipalName -eq '{0}'" -f $entry) `
+                    -Properties servicePrincipalName, objectClass -ErrorAction Stop |
                 Where-Object { $_.DistinguishedName -ne $object.DistinguishedName })
         }
         catch { Write-Info ("Could not check {0} for duplicates: {1}" -f $entry, $_.Exception.Message) 'Warn' }
 
         if ($elsewhere.Count -gt 0) {
-            Write-Info ("SPN {0} is already on {1} - not adding it, because a duplicate SPN breaks Kerberos for both accounts. Remove it there first, or use a name only this server answers on." -f `
-                    $entry, (($elsewhere | ForEach-Object { $_.DistinguishedName }) -join ', ')) 'Warn'
+            Write-Info ("SPN {0} is already registered on another object, so it was not added - a duplicate SPN breaks Kerberos for both accounts." -f $entry) 'Warn'
+            foreach ($holder in $elsewhere) {
+                $class = ''
+                if ($holder.PSObject.Properties['ObjectClass'] -and $holder.ObjectClass) {
+                    $class = [string](@($holder.ObjectClass) | Select-Object -Last 1)
+                }
+                $holderName = if ($holder.PSObject.Properties['Name'] -and $holder.Name) { [string]$holder.Name } else { '' }
+                Write-Info ("  held by: {0}{1}" -f $holderName, $(if ($class) { " ($class)" } else { '' })) 'Warn'
+                Write-Info ("           {0}" -f $holder.DistinguishedName) 'Warn'
+
+                $holderSpns = @()
+                if ($holder.PSObject.Properties['servicePrincipalName']) { $holderSpns = @($holder.servicePrincipalName) }
+                Write-SpnList -Label 'that object already has' -Values $holderSpns -Highlight $entry -Level 'Warn'
+            }
+            Write-Info ("  to free the name:  setspn -D {0} {1}" -f $entry, $(if ($holderName) { $holderName } else { '<that object>' })) 'Warn'
+            Write-Info '  or use a name only this server answers on, and pass it with -Spn.' 'Warn'
             continue
         }
         $toAdd += $entry
     }
 
-    if ($toAdd.Count -eq 0) { return $false }
+    if ($toAdd.Count -eq 0) {
+        if ($current.Count -gt 0) { Write-SpnList -Label ("current SPNs on {0}" -f $Account) -Values $current -Level 'Info' }
+        return $false
+    }
 
     if (-not $PSCmdlet.ShouldProcess($Account, ('Register SPN {0}' -f ($toAdd -join ', ')))) {
         Write-Info ("Would register on {0}: {1}" -f $Account, ($toAdd -join ', ')) 'Warn'
@@ -4235,6 +4286,7 @@ function Register-NdesGmsaSpn {
     catch {
         Write-Info ("Could not register {0} on {1}: {2}" -f ($toAdd -join ', '), $Account, $_.Exception.Message) 'Warn'
         Write-Info 'This needs write access to servicePrincipalName on the account: delegate it with dsacls, or run setspn -S by hand.' 'Warn'
+        Write-SpnList -Label ("current SPNs on {0} (unchanged)" -f $Account) -Values $current -Level 'Warn'
         return $false
     }
 
@@ -4245,9 +4297,11 @@ function Register-NdesGmsaSpn {
         $missing = @($toAdd | Where-Object { $after -notcontains $_ })
         if ($missing.Count -eq 0) {
             Write-Info ("SPN registered on {0}: {1}" -f $Account, ($toAdd -join ', ')) 'Ok'
+            Write-SpnList -Label ("SPNs now on {0}" -f $Account) -Values $after -Level 'Info'
             return $true
         }
         Write-Info ("SPN write did not stick: {0}" -f ($missing -join ', ')) 'Warn'
+        Write-SpnList -Label ("SPNs that are on {0}" -f $Account) -Values $after -Level 'Warn'
         return $false
     }
     catch {
