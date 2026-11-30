@@ -2478,7 +2478,18 @@ function Test-FeatureSource {
 
     $cabs = @(Get-ChildItem -LiteralPath $raw -Filter '*.cab' -File -ErrorAction SilentlyContinue)
     if ($cabs.Count -gt 0) {
-        return [pscustomobject]@{ Ok = $true; Kind = 'SxS folder'; Detail = ("{0} ({1:N0} cab file(s))" -f $raw, $cabs.Count) }
+        $bytes = ($cabs | Measure-Object -Property Length -Sum).Sum
+        $detail = ('{0} ({1:N0} cab file(s), {2:N1} MB)' -f $raw, $cabs.Count, ($bytes / 1MB))
+
+        # A full sources\SxS on Server media is small: it carries only the payload
+        # the base image leaves out, such as the .NET 3.5 and Internet Explorer
+        # optional packages. That is exactly what a failed NET-Framework-Features
+        # install needs, and it is worth saying so rather than letting an operator
+        # assume it will fix any missing role payload.
+        if ($cabs.Count -lt 20) {
+            $detail += ' - this looks like only the optional-feature payload (.NET 3.5, IE), not a full role payload'
+        }
+        return [pscustomobject]@{ Ok = $true; Kind = 'SxS folder'; Detail = $detail }
     }
 
     return [pscustomobject]@{
@@ -2526,7 +2537,7 @@ function Mount-IsoFeatureSource {
             throw ("{0} carries neither sources\SxS nor sources\install.wim, so it cannot be used as a feature source." -f $iso)
         }
 
-        $images = @(Get-WindowsImage -ImagePath $wim -ErrorAction Stop)
+        $images = @(Get-WimImages -Path $wim)
         if ($images.Count -eq 0) { throw ("{0} contains no images." -f $wim) }
 
         $edition = ''
@@ -2538,11 +2549,14 @@ function Mount-IsoFeatureSource {
         $index = 0
         if ($edition) {
             # EditionID is "ServerStandard" or "ServerDatacenter", while ImageName
-            # reads "Windows Server 2019 Standard". Only the last part is shared,
-            # so compare on that rather than on the whole string.
+            # reads "Windows Server 2019 SERVERSTANDARD" - the edition is glued to
+            # the word before it, so a word-boundary match finds nothing. Anchor on
+            # the end of the name instead, which also separates StandardCore from
+            # Standard.
             $suffix = $edition -replace '^(?i)server', ''
             if ($suffix) {
-                $match = @($images | Where-Object { $_.ImageName -and $_.ImageName -match ('(?i)\b' + [regex]::Escape($suffix) + '\b') })
+                $pattern = '(?i)' + [regex]::Escape($suffix) + '(\b|$)'
+                $match = @($images | Where-Object { $_.ImageName -and $_.ImageName -match $pattern })
                 if ($match.Count -eq 1) { $index = [int]$match[0].ImageIndex }
             }
         }
@@ -2564,6 +2578,101 @@ function Mount-IsoFeatureSource {
         }
         throw
     }
+}
+
+function Get-WimImageInfo {
+    <#
+        Reads a WIM's image list - index, name and version - without DISM.
+
+        Get-WindowsImage is the obvious way and is used first, but it requires
+        elevation. The metadata it reports is stored in the WIM itself as an
+        uncompressed XML resource, so it can be read directly: the header holds the
+        resource's size and offset, and the XML lists every image. That keeps the
+        version check working (and testable) without elevating, and without
+        depending on the WIMGAPI.
+
+        Returns an empty array when the file is not a WIM or the XML is compressed,
+        so callers can fall back rather than guess.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    $images = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        $header = New-Object byte[] 208
+        if ($stream.Read($header, 0, 208) -ne 208) { return @() }
+        if (-not ([System.Text.Encoding]::ASCII.GetString($header, 0, 5) -eq 'MSWIM')) { return @() }
+
+        # rhXmlData sits at offset 72: size(8, flags in the top byte), offset(8),
+        # original size(8). The size field carries flags, so mask them off.
+        $sizeField = [BitConverter]::ToUInt64($header, 72)
+        $flags = [int]($sizeField -shr 56)
+        $size = [int64]($sizeField -band 0x00FFFFFFFFFFFFFF)
+        $offset = [BitConverter]::ToInt64($header, 80)
+
+        if ($flags -band 0x04) { return @() }   # XPRESS-compressed: not readable here
+        if ($size -le 0 -or $size -gt 64MB -or $offset -le 0) { return @() }
+
+        $stream.Position = $offset
+        $buffer = New-Object byte[] $size
+        $read = 0
+        while ($read -lt $size) {
+            $got = $stream.Read($buffer, $read, $size - $read)
+            if ($got -le 0) { break }
+            $read += $got
+        }
+        if ($read -lt $size) { return @() }
+
+        $xml = [System.Text.Encoding]::Unicode.GetString($buffer)
+
+        # Each <IMAGE> element carries an index, a name and a version. Read them
+        # in blocks rather than with one cross-image regex, which would happily
+        # pair an index with a neighbouring image's version.
+        foreach ($match in [regex]::Matches($xml, '(?s)<IMAGE\s+INDEX="(\d+)".*?</IMAGE>')) {
+            $block = $match.Value
+            $index = [int]$match.Groups[1].Value
+            $name = ''
+            $nameMatch = [regex]::Match($block, '(?s)<NAME>(.*?)</NAME>')
+            if ($nameMatch.Success) { $name = $nameMatch.Groups[1].Value.Trim() }
+
+            $build = 0
+            $m = [regex]::Match($block, '(?s)<VERSION>.*?<MAJOR>(\d+)</MAJOR>.*?<MINOR>(\d+)</MINOR>.*?<BUILD>(\d+)</BUILD>(?:.*?<SPBUILD>(\d+)</SPBUILD>)?')
+            if ($m.Success) {
+                $revision = 0
+                if ($m.Groups[4].Success -and $m.Groups[4].Value) { $revision = [int]$m.Groups[4].Value }
+                $build = [version]::new([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, $revision)
+            }
+            $images.Add([pscustomobject]@{ ImageIndex = $index; ImageName = $name; Version = $build })
+        }
+        return $images.ToArray()
+    }
+    catch { return @() }
+    finally { if ($stream) { $stream.Dispose() } }
+}
+
+function Get-WimImages {
+    <#
+        Every image in a WIM, via Get-WindowsImage where that is permitted and by
+        reading the file's own metadata where it is not.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+
+    try {
+        $images = @(Get-WindowsImage -ImagePath $Path -ErrorAction Stop)
+        if ($images.Count -gt 0) {
+            return @($images | ForEach-Object {
+                    $v = $null
+                    if ($_.Version) { try { $v = [version]$_.Version } catch { } }
+                    [pscustomobject]@{ ImageIndex = [int]$_.ImageIndex; ImageName = [string]$_.ImageName; Version = $v }
+                })
+        }
+    }
+    catch { }
+
+    return @(Get-WimImageInfo -Path $Path)
 }
 
 function Get-OsBuildNumber {
@@ -2588,21 +2697,25 @@ function Get-FeatureSourceBuildNumber {
     <#
         The Windows version the media was built from.
 
-        Read from the media's install.wim when it has one, because that carries the
-        version on each image and is authoritative; otherwise from the build number
-        embedded in the SxS cab file names. Returns $null when neither is available,
-        which is reported rather than assumed.
+        Read from the media's install.wim, which carries the version on each image
+        and is authoritative; otherwise from the build number embedded in the SxS
+        cab file names, which only some media include. Returns $null when neither is
+        available, which is reported rather than assumed.
+
+        The WIM is read through Get-WimImages, so this works whether or not the
+        caller is elevated.
     #>
     param([Parameter(Mandatory)][string]$Source)
 
     if ($Source -match '^(?i)wim:(.+):(\d+)$') {
         $wim = $Matches[1]
-        $index = [int]$Matches[2]
-        try {
-            $image = Get-WindowsImage -ImagePath $wim -Index $index -ErrorAction Stop
-            if ($image.Version) { return [version]$image.Version }
+        $wantedIndex = [int]$Matches[2]
+        $images = @(Get-WimImages -Path $wim)
+        if ($images.Count -gt 0) {
+            $chosen = $images | Where-Object { $_.ImageIndex -eq $wantedIndex } | Select-Object -First 1
+            if (-not $chosen) { $chosen = $images[0] }
+            if ($chosen.Version -and $chosen.Version.Build -gt 0) { return $chosen.Version }
         }
-        catch { }
         return $null
     }
 
@@ -2611,14 +2724,13 @@ function Get-FeatureSourceBuildNumber {
     $sourcesDir = Split-Path -Parent $Source
     $wimPath = Join-Path $sourcesDir 'install.wim'
     if (Test-Path -LiteralPath $wimPath) {
-        try {
-            $images = @(Get-WindowsImage -ImagePath $wimPath -ErrorAction Stop)
-            if ($images.Count -gt 0 -and $images[0].Version) { return [version]$images[0].Version }
-        }
-        catch { }
+        $images = @(Get-WimImages -Path $wimPath)
+        if ($images.Count -gt 0 -and $images[0].Version -and $images[0].Version.Build -gt 0) { return $images[0].Version }
     }
 
-    # SxS cab names carry their build: ...~amd64~~10.0.17763.4131.cab
+    # SxS cab names carry their build when the media includes it:
+    # ...~amd64~~10.0.17763.4131.cab. Refresh media often omits it entirely, which
+    # is why the WIM is tried first.
     $cabs = @(Get-ChildItem -LiteralPath $Source -Filter '*.cab' -File -ErrorAction Stop | Select-Object -First 200)
     $found = New-Object System.Collections.Generic.List[version]
     foreach ($cab in $cabs) {

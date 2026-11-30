@@ -1080,9 +1080,21 @@ and prints the value to use on the target:
      .\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource C:\NDESMigration\sxs
 ```
 
-The copy is roughly 300 MB and contains only `.cab` files and their manifests. Move
-it however bundles are moved — a share, a USB disk, `robocopy`. `-MediaPath` takes a
-drive that is already mounted instead of an ISO.
+On real Server 2019 media (17763.3650, evaluation, refresh build) `sources\SxS` is
+**4 cab files totalling 69.8 MB** — the Internet Explorer optional package and the
+.NET 3.5 on-demand package, both in neutral and `en-US` variants. That is the whole
+of it: `SxS` carries only the payload the base image leaves out, not the role
+payload that lives in `install.wim`. So it is exactly right for the common failure
+(`NET-Framework-Features`, which is the .NET 3.5 stack) and will not help with a
+missing role service. `Test-FeatureSource` says so when it sees a small `SxS`:
+
+```
+[ok]   Feature source: E:\sources\SxS (SxS folder) - E:\sources\SxS (4 cab file(s), 69.8 MB)
+       - this looks like only the optional-feature payload (.NET 3.5, IE), not a full role payload
+```
+
+Move the folder however bundles are moved — a share, a USB disk, `robocopy`.
+`-MediaPath` takes a drive that is already mounted instead of an ISO.
 
 **Or let the restore mount the ISO itself**, so there is nothing to mount or copy by
 hand:
@@ -1118,6 +1130,24 @@ The version comes from the media's `install.wim` when it has one, since each ima
 carries it; otherwise from the build number embedded in the SxS cab names
 (`…~amd64~~10.0.17763.4131.cab`). Nothing is inferred from the file name of the ISO,
 which proves nothing.
+
+The WIM is read directly rather than through `Get-WindowsImage`, because that cmdlet
+requires elevation and the WIM's metadata is stored in the file as an uncompressed
+XML resource. On the evaluation media used here that yields all four images and
+their build:
+
+```
+index=1  Windows Server 2019 SERVERSTANDARDCORE    10.0.17763.3650
+index=2  Windows Server 2019 SERVERSTANDARD        10.0.17763.3650
+index=3  Windows Server 2019 SERVERDATACENTERCORE  10.0.17763.3650
+index=4  Windows Server 2019 SERVERDATACENTER      10.0.17763.3650
+```
+
+That matters for the `install.wim` fallback, where the image index has to name an
+edition this server can run. Edition matching anchors on the end of the image name:
+`EditionID` reads `ServerStandard` while the image is
+`Windows Server 2019 SERVERSTANDARD`, glued together with no word boundary, and
+`ServerStandardCore` has to resolve to a different index than `ServerStandard`.
 
 `-FeatureSource` accepts every shape Windows does:
 
