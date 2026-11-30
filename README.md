@@ -496,6 +496,31 @@ You are prompted to confirm, each defaulting to the backed-up value:
 | RA signing template | MSCEP `SignatureTemplate` (`NDESUser`) |
 | Server FQDN | `hostname.dnsdomain` |
 
+**The CA configuration is `<CA host>\<CA name>`** — the CA's common name, not the
+host's, and not the CA's distinguished name. Three places to get it, in order of
+least effort:
+
+| Where | How |
+| --- | --- |
+| The bundle you are restoring | `-Backup` captured MSCEP `CAInfo\Configuration`, so it is offered as the prompt's default — pressing Enter accepts it, and `ndes-config.json` holds it if you want to read it directly |
+| The CA itself | `certutil -getconfig` on the CA prints exactly this string; `certsrv.msc` shows the CA name in the console tree |
+| AD, if you only have the certificate's issuer | the CA's `pKIEnrollmentService` object carries both: `cn` is the CA name, `dNSHostName` is the host |
+
+Then prove it before relying on it, from the server that will use it:
+
+```powershell
+certutil -config ca.contoso.com\CONTOSO-SUBCA -ping
+certutil -config ca.contoso.com\CONTOSO-SUBCA -CATemplates
+```
+
+`-ping` proves RPC/DCOM reachability; `-CATemplates` proves the templates are
+published, which is the failure this restore actually trips over. `-Restore -Preflight`
+runs both for you.
+
+A renewal has no bundle to read it from, which is why `-Renew` takes it as a
+parameter and `-RegisterRenewalTask` writes it into the scheduled task's command
+line.
+
 then for the service account password, which is used only to set the app pool
 identity and is never written to disk.
 
