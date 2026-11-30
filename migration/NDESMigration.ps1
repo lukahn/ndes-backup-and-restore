@@ -76,15 +76,17 @@
     from installation media (C:\NDESMigration\sxs, produced by
     Export-NdesFeatureSource.ps1), the same folder on mounted media
     (D:\sources\sxs), a WIM with an image index (wim:D:\sources\install.wim:2)
-    or a mounted image. A shared Windows folder also works, but is not
-    recommended: it exposes the SAM, SECURITY and SYSTEM hives.
+    or a mounted image. The media's build is compared with this server's, and a
+    different Windows release stops the run. A shared Windows folder also works,
+    but is not recommended: it exposes the SAM, SECURITY and SYSTEM hives.
 
 .PARAMETER IsoPath
     With -Restore: an ISO to mount and use as the feature source, so nothing has to
     be mounted or copied by hand. Its sources\SxS is used if present; otherwise its
-    install.wim, with the image index matched to this server's edition. The media
-    must be the same Windows release as this server, and at the same patch level or
-    newer. Dismounted when the restore ends, whether it succeeded or not.
+    install.wim, with the image index matched to this server's edition. The media's
+    build is compared with this server's before anything is installed, and a
+    different Windows release stops the run. Dismounted when the restore ends,
+    whether it succeeded or not.
 
 .PARAMETER CAConfig
     Override the CA configuration string (default: captured value).
@@ -2564,6 +2566,122 @@ function Mount-IsoFeatureSource {
     }
 }
 
+function Get-OsBuildNumber {
+    <#
+        This server's build, as version, from the registry rather than
+        [Environment]::OSVersion, which reports 0 for the revision.
+    #>
+    $build = '0.0.0.0'
+    try {
+        $key = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $current = [string]$key.CurrentBuildNumber
+        if (-not $current) { $current = [string]([version]$key.CurrentVersion).Build.ToString() }
+        $ubr = 0
+        if ($null -ne $key.UBR) { $ubr = [int]$key.UBR }
+        if ($current) { $build = ('10.0.{0}.{1}' -f $current, $ubr) }
+    }
+    catch { }
+    try { return [version]$build } catch { return [version]'0.0.0.0' }
+}
+
+function Get-FeatureSourceBuildNumber {
+    <#
+        The Windows version the media was built from.
+
+        Read from the media's install.wim when it has one, because that carries the
+        version on each image and is authoritative; otherwise from the build number
+        embedded in the SxS cab file names. Returns $null when neither is available,
+        which is reported rather than assumed.
+    #>
+    param([Parameter(Mandatory)][string]$Source)
+
+    if ($Source -match '^(?i)wim:(.+):(\d+)$') {
+        $wim = $Matches[1]
+        $index = [int]$Matches[2]
+        try {
+            $image = Get-WindowsImage -ImagePath $wim -Index $index -ErrorAction Stop
+            if ($image.Version) { return [version]$image.Version }
+        }
+        catch { }
+        return $null
+    }
+
+    if (-not (Test-Path -LiteralPath $Source -PathType Container)) { return $null }
+
+    $sourcesDir = Split-Path -Parent $Source
+    $wimPath = Join-Path $sourcesDir 'install.wim'
+    if (Test-Path -LiteralPath $wimPath) {
+        try {
+            $images = @(Get-WindowsImage -ImagePath $wimPath -ErrorAction Stop)
+            if ($images.Count -gt 0 -and $images[0].Version) { return [version]$images[0].Version }
+        }
+        catch { }
+    }
+
+    # SxS cab names carry their build: ...~amd64~~10.0.17763.4131.cab
+    $cabs = @(Get-ChildItem -LiteralPath $Source -Filter '*.cab' -File -ErrorAction Stop | Select-Object -First 200)
+    $found = New-Object System.Collections.Generic.List[version]
+    foreach ($cab in $cabs) {
+        if ($cab.Name -match '~(\d+\.\d+\.\d+\.\d+)\.cab$') {
+            try { $found.Add([version]$Matches[1]) } catch { }
+        }
+    }
+    if ($found.Count -gt 0) { return ($found | Sort-Object -Descending | Select-Object -First 1) }
+    return $null
+}
+
+function Test-FeatureSourceVersion {
+    <#
+        Compares the media's build with this server's.
+
+        Windows will not service one release from another release's payload, and it
+        says so with an error that names neither. Catching it up front turns a
+        confusing 0x800f081f into "this is Server 2019 media and you are on 2022".
+
+        A build match with an older revision is only a warning: the payload is often
+        still sufficient, but a target patched past the media can fail needing files
+        the media does not have.
+    #>
+    param([Parameter(Mandatory)][string]$Source)
+
+    $current = Get-OsBuildNumber
+    $media = Get-FeatureSourceBuildNumber -Source $Source
+
+    if (-not $media -or $media.Build -eq 0) {
+        return [pscustomobject]@{
+            State   = 'Unknown'
+            Current = $current
+            Media   = $null
+            Detail  = ("the media's version could not be read, so it was not compared with this server ({0})" -f $current)
+        }
+    }
+
+    if ($media.Major -ne $current.Major -or $media.Minor -ne $current.Minor -or $media.Build -ne $current.Build) {
+        return [pscustomobject]@{
+            State   = 'Mismatch'
+            Current = $current
+            Media   = $media
+            Detail  = ("this server is {0} and the media is {1} - a feature source must be the same Windows release as the server it services" -f $current, $media)
+        }
+    }
+
+    if ($current.Revision -gt 0 -and $media.Revision -lt $current.Revision) {
+        return [pscustomobject]@{
+            State   = 'Older'
+            Current = $current
+            Media   = $media
+            Detail  = ("the media is {0} and this server is {1} - same release, older patch level. The install may fail needing files the media does not have; a refreshed ISO at this level or newer avoids it" -f $media, $current)
+        }
+    }
+
+    return [pscustomobject]@{
+        State   = 'Match'
+        Current = $current
+        Media   = $media
+        Detail  = ("media {0} matches this server {1}" -f $media, $current)
+    }
+}
+
 function Get-FeatureSourceGuidance {
     <#
         The four source shapes, as text, for when an install fails and the
@@ -4593,6 +4711,19 @@ function Invoke-Restore {
             throw ("Not a usable -FeatureSource: {0}" -f $sourceCheck.Detail)
         }
         Write-Info ("Feature source: {0} ({1}) - {2}" -f $featureSource, $sourceCheck.Kind, $sourceCheck.Detail) 'Ok'
+
+        # A source from another Windows release cannot service this one, and the
+        # failure it produces names neither, so compare before the long path runs.
+        $versionCheck = Test-FeatureSourceVersion -Source $featureSource
+        switch ($versionCheck.State) {
+            'Mismatch' {
+                Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn'
+                throw ("The feature source is the wrong Windows release: {0}" -f $versionCheck.Detail)
+            }
+            'Older' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
+            'Match' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Ok' }
+            default { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
+        }
 
         # Normalise for the rest of the run, so a quoted path works the same as a
         # bare one in Install-WindowsFeature and DISM.

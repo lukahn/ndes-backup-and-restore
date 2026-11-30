@@ -1099,6 +1099,26 @@ than guessed; if that cannot be resolved it stops and names the indices availabl
 `-IsoPath` and `-FeatureSource` are mutually exclusive, and neither is used by
 `-Verify` or `-Preflight`, which change nothing.
 
+**The media version is compared with the server's before anything is installed.**
+Windows will not service one release from another release's payload, and reports it
+with an error that names neither. The check turns that into a sentence:
+
+```
+[warn] Feature source version: this server is 10.0.17763.4131 and the media is 10.0.20348.2402 - a feature source must be the same Windows release as the server it services
+```
+
+| Result | Meaning | Effect |
+| --- | --- | --- |
+| `Match` | same release, media revision at or above the server's | continues |
+| `Older` | same release, lower revision | warns — the install may fail needing files the media lacks |
+| `Mismatch` | different release | **stops before any change** |
+| `Unknown` | version not readable from the media | warns that it could not be compared |
+
+The version comes from the media's `install.wim` when it has one, since each image
+carries it; otherwise from the build number embedded in the SxS cab names
+(`…~amd64~~10.0.17763.4131.cab`). Nothing is inferred from the file name of the ISO,
+which proves nothing.
+
 `-FeatureSource` accepts every shape Windows does:
 
 | Value | What it is |
