@@ -12,16 +12,19 @@ automated-backups/
 softwareCheck/
 
 # Migration bundles and logs
+NDES_Scripts/
+NDES_Scripts-latest/
+# The pre-rename default folder. Local bundles from earlier runs still sit here,
+# and a stale one must not be committed by accident.
 NDESMigration/
-NDESMigration-latest/
 **/ndes-config.json
-**/ndesmigration-*.log
+**/ndes_scripts-*.log
 
 # One exception: example/ holds a redacted sample bundle and the log -Backup
 # produced from it, so the file shape is visible without publishing a real one.
 # Hostnames, accounts and thumbprints in it are placeholders.
 !example/**
-!example/NDESMigration/**
+!example/NDES_Scripts/**
 
 # The capture kit's own lab notes (sanitised copies live in docs/)
 AD-CA.txt

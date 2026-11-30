@@ -1321,7 +1321,7 @@ foreach ($endpoint in $endpoints) {
         Write-Info 'IIS is serving mscep.dll as a static file, so the ISAPI never runs. Two things make IIS do that, and the first one is not visible in Handler Mappings:' 'Warn'
         Write-Info ('   1. Handler Mappings > Edit Feature Permissions for {0}: Execute must be allowed (handlers accessPolicy "Read, Execute"). ISAPI-dll requires Execute and IIS skips it with the inherited "Read, Script".' -f $ScepVdir) 'Warn'
         Write-Info '   2. StaticFile (path *) must sit BELOW ISAPI-dll (path *.dll) in the handler list.' 'Warn'
-        Write-Info 'NDESMigration -Restore writes both. To check by hand: appcmd list config "<site>/CertSrv/mscep" -section:system.webServer/handlers' 'Warn'
+        Write-Info 'NDES_Scripts -Restore writes both. To check by hand: appcmd list config "<site>/CertSrv/mscep" -section:system.webServer/handlers' 'Warn'
         $result.Problem = 'mscep.dll served as a static file'
         $results += $result
         continue

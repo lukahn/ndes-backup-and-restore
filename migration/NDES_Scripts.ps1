@@ -58,11 +58,11 @@
 
 .PARAMETER Path
     Bundle folder. With -Backup, the destination (default
-    C:\NDESMigration\<host>-<timestamp>); existing folders are fine, but an
+    C:\NDES_Scripts\<host>-<timestamp>); existing folders are fine, but an
     existing ndes-config.json is only overwritten with -Force. Relative paths
     and UNC paths are accepted. With -Restore, the bundle to use - a folder or
     the ndes-config.json file itself; if omitted, the newest bundle under
-    C:\NDESMigration is used.
+    C:\NDES_Scripts is used.
 
 .PARAMETER FromCapture
     With -Backup: read an existing NdesCapture-NDES folder instead of the live
@@ -96,7 +96,7 @@
 .PARAMETER FeatureSource
     With -Restore: where to get feature payload from when this server cannot
     download it. Accepts any of the shapes Windows does - an SxS folder copied
-    from installation media (C:\NDESMigration\sxs, produced by
+    from installation media (C:\NDES_Scripts\sxs, produced by
     Export-NdesFeatureSource.ps1), the same folder on mounted media
     (D:\sources\sxs), a WIM with an image index (wim:D:\sources\install.wim:2)
     or a mounted image. The media's build is compared with this server's, and a
@@ -159,38 +159,38 @@
     With -Restore: recreate IIS objects that already exist.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Backup
+    .\NDES_Scripts.ps1 -Backup
 
-    Captures this server into C:\NDESMigration\NDES-20261123-140000.
+    Captures this server into C:\NDES_Scripts\NDES-20261123-140000.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Backup -FromCapture C:\Uploads\NdesCapture-NDES -Path C:\Staging\ndes
+    .\NDES_Scripts.ps1 -Backup -FromCapture C:\Uploads\NdesCapture-NDES -Path C:\Staging\ndes
 
     Builds a bundle from an existing capture folder.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Restore -Path C:\Staging\ndes
+    .\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes
 
     Rebuilds NDES on this server, prompting for the service account password.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Restore -Path C:\Staging\ndes -WhatIf
+    .\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes -WhatIf
 
     Shows every change the restore would make without making any of them.
     Note that -WhatIf does NOT validate permissions - add -Preflight for that.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Restore -Path C:\Staging\ndes -Preflight
+    .\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes -Preflight
 
     Runs the read-only preflight checks against the target and exits.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
+    .\NDES_Scripts.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
 
     Shows which certificates are within the renewal window without requesting any.
 
 .EXAMPLE
-    .\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
+    .\NDES_Scripts.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
 
     Registers a daily task that renews the NDES certificates as SYSTEM shortly before
     they expire, and keeps the HTTPS binding pointing at the current one.
@@ -661,14 +661,14 @@ function Write-Trace {
 function Initialize-Log {
     param([Parameter(Mandatory)][string]$Directory)
     if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Path $Directory -Force | Out-Null }
-    $script:LogFile = Join-Path $Directory ('ndesmigration-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    Add-Content -LiteralPath $script:LogFile -Value ("NDESMigration on {0} at {1:o}" -f $env:COMPUTERNAME, (Get-Date)) -WhatIf:$false
+    $script:LogFile = Join-Path $Directory ('ndes_scripts-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Add-Content -LiteralPath $script:LogFile -Value ("NDES_Scripts on {0} at {1:o}" -f $env:COMPUTERNAME, (Get-Date)) -WhatIf:$false
     Add-Content -LiteralPath $script:LogFile -Value ("Script: {0} ({1:o}) sha256 {2}" -f $script:ScriptPath, $script:ScriptBuilt, $script:ScriptHash) -WhatIf:$false
 }
 
 function Write-ScriptIdentity {
     # Printed before the first change, so the log always names the copy that ran.
-    $name = if ($script:ScriptPath) { Split-Path -Leaf $script:ScriptPath } else { 'NDESMigration.ps1' }
+    $name = if ($script:ScriptPath) { Split-Path -Leaf $script:ScriptPath } else { 'NDES_Scripts.ps1' }
     $size = ''
     if ($script:ScriptPath -and (Test-Path -LiteralPath $script:ScriptPath)) {
         $bytes = (Get-Item -LiteralPath $script:ScriptPath).Length
@@ -1644,14 +1644,14 @@ function Resolve-BackupPath {
         Works out where the bundle goes.
 
         -Path is the bundle FOLDER. When omitted, a timestamped folder under
-        C:\NDESMigration is used so repeated backups never collide. Relative
+        C:\NDES_Scripts is used so repeated backups never collide. Relative
         paths are resolved once, up front, so the log, the summary and the
         restore hint all name the same absolute place.
     #>
     param([string]$Requested)
 
     if ([string]::IsNullOrWhiteSpace($Requested)) {
-        $Requested = Join-Path 'C:\NDESMigration' ('{0}-{1}' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        $Requested = Join-Path 'C:\NDES_Scripts' ('{0}-{1}' -f $env:COMPUTERNAME, (Get-Date -Format 'yyyyMMdd-HHmmss'))
     }
 
     if (-not [System.IO.Path]::IsPathRooted($Requested)) {
@@ -1764,7 +1764,7 @@ function Invoke-Backup {
     }
 
     Write-Step 'Backup complete'
-    Write-Info ("Restore on the target with:  .\NDESMigration.ps1 -Restore -Path '{0}'" -f $Path)
+    Write-Info ("Restore on the target with:  .\NDES_Scripts.ps1 -Restore -Path '{0}'" -f $Path)
 }
 
 # ----------------------------------------------------------------- preflight ---
@@ -2297,7 +2297,7 @@ function Resolve-BundlePath {
         throw "No ndes-config.json found in $candidate"
     }
 
-    $root = 'C:\NDESMigration'
+    $root = 'C:\NDES_Scripts'
     if (-not (Test-Path -LiteralPath $root)) { throw "No -Path supplied and $root does not exist." }
     $latest = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
         Where-Object { Test-Path (Join-Path $_.FullName 'ndes-config.json') } |
@@ -3144,11 +3144,11 @@ function Get-FeatureSourceGuidance {
     return @(
         'A feature install that needs payload it cannot find fails with 0x800F0906, 0x800F081F or 0x800F0954.'
         'Point -FeatureSource at any of these:'
-        '  C:\NDESMigration\sxs           an SxS folder copied from media (Export-NdesFeatureSource.ps1)'
+        '  C:\NDES_Scripts\sxs           an SxS folder copied from media (Export-NdesFeatureSource.ps1)'
         '  D:\sources\sxs                 the same, straight off mounted installation media'
         '  wim:D:\sources\install.wim:2   a WIM, with the image index after the file name'
         '  C:\mount\Windows               a mounted image'
-        'Produce the first with: .\migration\Export-NdesFeatureSource.ps1 -IsoPath <iso> -Destination C:\NDESMigration\sxs'
+        'Produce the first with: .\migration\Export-NdesFeatureSource.ps1 -IsoPath <iso> -Destination C:\NDES_Scripts\sxs'
         'The source must be at the same patch level as, or newer than, this server, or the install can fail on missing updated files.'
     )
 }
@@ -3436,7 +3436,7 @@ function Install-NdesFeatures {
 
                     if ($fatal.Count -gt 0) {
                         Write-Info 'The image still does not offer these features. Either revert this server to a build that has them, or supply the payload:' 'Warn'
-                        Write-Info ('  .\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource D:\sources\sxs' ) 'Warn'
+                        Write-Info ('  .\NDES_Scripts.ps1 -Restore -Path <bundle> -FeatureSource D:\sources\sxs' ) 'Warn'
                         throw ("Cannot continue without {0}." -f ($fatal -join ', '))
                     }
                     Write-Info 'The repair worked; continuing with the restore' 'Ok'
@@ -5201,7 +5201,7 @@ function Invoke-AsSystem {
     # LastTaskResult, so a stale 0 makes a task that has not started yet look
     # finished - and its "result" would be the previous run's. A distinct name also
     # means a run cannot collide with one left behind by an earlier failure.
-    $taskName = 'NDESMigration-assystem-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
+    $taskName = 'NDES_Scripts-assystem-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8))
 
     foreach ($file in @($outPath, $exitPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
@@ -5758,7 +5758,7 @@ function Invoke-Restore {
 
     # Logs go beside the bundles, not inside the bundle: the bundle is a
     # read-only artefact that may be kept for later restores.
-    $logRoot = 'C:\NDESMigration\logs'
+    $logRoot = 'C:\NDES_Scripts\logs'
     if (-not (Test-Path -LiteralPath $logRoot)) { New-Item -ItemType Directory -Path $logRoot -Force | Out-Null }
     Initialize-Log -Directory $logRoot
     Write-Step ("Restoring NDES from {0}" -f $configFile)
@@ -6148,7 +6148,7 @@ function Get-NdesEndpointResponse {
     $request.Method = 'GET'
     $request.Timeout = $TimeoutSec * 1000
     $request.AllowAutoRedirect = $true
-    $request.UserAgent = 'NDESMigration'
+    $request.UserAgent = 'NDES_Scripts'
     $request.KeepAlive = $false
     if ($Credential) { $request.Credentials = $Credential.GetNetworkCredential() }
     elseif ($UseDefaultCredentials) { $request.UseDefaultCredentials = $true }
@@ -7379,9 +7379,9 @@ function Register-NdesRenewalTask {
     # A copy, so the task does not depend on the folder this was run from: scripts
     # get run from temp shares, and a renewal that cannot find its own file fails
     # silently at 3am.
-    $installRoot = 'C:\ProgramData\NDESMigration'
+    $installRoot = 'C:\ProgramData\NDES_Scripts'
     if (-not (Test-Path -LiteralPath $installRoot)) { New-Item -ItemType Directory -Path $installRoot -Force | Out-Null }
-    $copy = Join-Path $installRoot 'NDESMigration.ps1'
+    $copy = Join-Path $installRoot 'NDES_Scripts.ps1'
     if ($script:ScriptPath -and (Test-Path -LiteralPath $script:ScriptPath)) {
         Copy-Item -LiteralPath $script:ScriptPath -Destination $copy -Force
         Write-Info ('Script copy        : {0}' -f $copy) 'Ok'
@@ -7414,7 +7414,7 @@ elseif ($Renew) {
         throw '-Renew needs -CAConfig (CAHost\CAName): a renewal is a fresh request, and the CA has to be named.'
     }
 
-    $logRoot = 'C:\NDESMigration\logs'
+    $logRoot = 'C:\NDES_Scripts\logs'
     Initialize-Log -Directory $logRoot | Out-Null
     Write-ScriptIdentity
 

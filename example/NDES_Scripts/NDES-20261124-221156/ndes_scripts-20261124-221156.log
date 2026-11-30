@@ -1,4 +1,4 @@
-NDESMigration on NDES at 2026-11-24T22:11:56.3001565+11:00
+NDES_Scripts on NDES at 2026-11-24T22:11:56.3001565+11:00
 
 == Capturing NDES configuration
    Source: live server (NDES)
@@ -13,11 +13,11 @@ NDESMigration on NDES at 2026-11-24T22:11:56.3001565+11:00
   [ok]   RA templates          : encryption=NDESUser, signing=NDESUser
   [ok]   Service account       : CONTOSO\svc_ndes
   [ok]   Bindings              : http *:80:, https *:443:
-  [ok]   Bundle                : C:\NDESMigration\NDES-20261124-221156\ndes-config.json
+  [ok]   Bundle                : C:\NDES_Scripts\NDES-20261124-221156\ndes-config.json
   [warn] MSCEP EncryptionTemplate = 'NDESUser' is NOT machine-capable, so a restore cannot re-enrol it into the machine store.
   [warn] Use a template whose AD flags carry 0x40 (CEPEncryption, MachineEnrollmentAgent) and pass it with -RAEncryptionTemplate / -RASigningTemplate at restore time.
   [warn] MSCEP SignatureTemplate = 'NDESUser' is NOT machine-capable, so a restore cannot re-enrol it into the machine store.
   [warn] Use a template whose AD flags carry 0x40 (CEPEncryption, MachineEnrollmentAgent) and pass it with -RAEncryptionTemplate / -RASigningTemplate at restore time.
 
 == Backup complete
-   Restore on the target with:  .\NDESMigration.ps1 -Restore -Path 'C:\NDESMigration\NDES-20261124-221156'
+   Restore on the target with:  .\NDES_Scripts.ps1 -Restore -Path 'C:\NDES_Scripts\NDES-20261124-221156'

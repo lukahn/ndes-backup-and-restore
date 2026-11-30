@@ -38,9 +38,9 @@
     Overwrite an existing non-empty destination.
 
 .EXAMPLE
-    .\Export-NdesFeatureSource.ps1 -IsoPath D:\en_windows_server_2019.iso -Destination C:\NDESMigration\sxs
+    .\Export-NdesFeatureSource.ps1 -IsoPath D:\en_windows_server_2019.iso -Destination C:\NDES_Scripts\sxs
 
-    Mounts the ISO, copies sources\SxS into C:\NDESMigration\sxs, and prints the
+    Mounts the ISO, copies sources\SxS into C:\NDES_Scripts\sxs, and prints the
     -FeatureSource value to pass on the target server.
 
 .EXAMPLE
@@ -180,7 +180,7 @@ try {
 
     # --- how to use it ---------------------------------------------------
     Write-Step 'Use it on the target'
-    Write-Info ('  .\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource {0}' -f $Destination)
+    Write-Info ('  .\NDES_Scripts.ps1 -Restore -Path <bundle> -FeatureSource {0}' -f $Destination)
     Write-Info ''
     Write-Info 'The source must be at the same patch level as the target, or newer. If the target is' 'Warn'
     Write-Info 'patched past this media, the install can fail because it needs files the media lacks.' 'Warn'

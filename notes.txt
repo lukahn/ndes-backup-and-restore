@@ -1,8 +1,8 @@
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 
-.\NDESMigration.ps1 -Backup
+.\NDES_Scripts.ps1 -Backup
 
-.\NDESMigration.ps1 -Restore -Path C:\NDESMigration\NDES-20261123-173058 -RAEncryptionTemplate CEPEncryption -RASigningTemplate MachineEnrollmentAgent -SkipPreFlight
+.\NDES_Scripts.ps1 -Restore -Path C:\NDES_Scripts\NDES-20261123-173058 -RAEncryptionTemplate CEPEncryption -RASigningTemplate MachineEnrollmentAgent -SkipPreFlight
 
 ---
 .\Start-NdesCapture.ps1 -Label ndes

@@ -13,7 +13,7 @@ bundle — with the evidence for every decision recorded in this repository.
 | Folder | What is in it |
 | --- | --- |
 | `capture/` | Measures what an NDES install changes: `Start-NdesCapture.ps1`, `Stop-NdesCapture.ps1`, `Compare-NdesCapture.ps1`, plus the optional file- and directory-auditing helpers, `lib/` and `config/` |
-| `migration/` | `NDESMigration.ps1` (`-Backup` / `-Restore` / `-Verify`), `Get-TemplateFlags.ps1`, `Diagnose-Ndes503.ps1` |
+| `migration/` | `NDES_Scripts.ps1` (`-Backup` / `-Restore` / `-Verify`), `Get-TemplateFlags.ps1`, `Diagnose-Ndes503.ps1` |
 | `test/` | `Test-NdesEnrollment.ps1` — a real SCEP enrolment over HTTP and HTTPS, using only inbox Windows code |
 | `docs/` | Working notes from the lab that produced this, with hostnames and accounts replaced by placeholders |
 | `example/` | A redacted bundle plus the log `-Backup` wrote for it, so the file shape is visible without publishing a real one |
@@ -34,8 +34,8 @@ install beyond what ships with the role.
 .\capture\Compare-NdesCapture.ps1 -Label ndes
 
 # on the working server, then on the new one
-.\migration\NDESMigration.ps1 -Backup
-.\migration\NDESMigration.ps1 -Restore -Path C:\NDESMigration\NDES-<stamp> `
+.\migration\NDES_Scripts.ps1 -Backup
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\NDES_Scripts\NDES-<stamp> `
     -RAEncryptionTemplate CEPEncryption -RASigningTemplate MachineEnrollmentAgent
 
 # prove it actually enrols
@@ -303,7 +303,7 @@ only. Auditing reads multiplies the event count for no benefit.
 
 ## Migrating NDES to another server (no Enterprise Admin)
 
-[NDESMigration.ps1](./migration/NDESMigration.ps1) rebuilds an NDES configuration on a new
+[NDES_Scripts.ps1](./migration/NDES_Scripts.ps1) rebuilds an NDES configuration on a new
 server **without the NDES setup wizard**, and therefore without Enterprise Admin.
 
 The wizard needs EA because it publishes RA certificates to the service account
@@ -449,17 +449,17 @@ machine-specific (no thumbprint hashes, no private-key copies) has to move.
 
 ```powershell
 # on the working NDES server: default destination
-.\migration\NDESMigration.ps1 -Backup
+.\migration\NDES_Scripts.ps1 -Backup
 
 # choose where the bundle goes
-.\migration\NDESMigration.ps1 -Backup -Path D:\Backups\ndes-2026-11
+.\migration\NDES_Scripts.ps1 -Backup -Path D:\Backups\ndes-2026-11
 
 # or build a bundle from an existing NdesCapture folder
-.\migration\NDESMigration.ps1 -Backup -FromCapture C:\Uploads\NdesCapture-NDES -Path C:\Staging\ndes
+.\migration\NDES_Scripts.ps1 -Backup -FromCapture C:\Uploads\NdesCapture-NDES -Path C:\Staging\ndes
 ```
 
 `-Path` is the bundle **folder** — the script writes `ndes-config.json` into it.
-The default is `C:\NDESMigration\<host>-<timestamp>`, so repeated backups never
+The default is `C:\NDES_Scripts\<host>-<timestamp>`, so repeated backups never
 collide. An existing folder is a valid destination; only an existing
 `ndes-config.json` is a conflict, and that needs `-Force` to overwrite. Relative
 paths and UNC paths (`\\server\share\...)` both work.
@@ -472,13 +472,13 @@ source machine's WAS key and cannot leave it.
 
 ```powershell
 # on the new server: domain-joined, elevated
-.\migration\NDESMigration.ps1 -Restore -Path C:\Staging\ndes
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes
 
 # -Path also accepts the file itself, which is what people copy across
-.\migration\NDESMigration.ps1 -Restore -Path C:\Staging\ndes\ndes-config.json
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes\ndes-config.json
 
 # see every change first, without making any
-.\migration\NDESMigration.ps1 -Restore -Path C:\Staging\ndes -WhatIf
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes -WhatIf
 ```
 
 `-WhatIf` covers the app pool, applications, registry values, certificate
@@ -728,7 +728,7 @@ So the SPN is registered from outside, as whoever runs the restore:
 - Reached through a CNAME or load balancer? Add those names yourself:
 
 ```powershell
-.\migration\NDESMigration.ps1 -Restore -Path <bundle> -UseGmsa `
+.\migration\NDES_Scripts.ps1 -Restore -Path <bundle> -UseGmsa `
     -Spn HTTP/ndes-alias.contoso.com
 ```
 
@@ -962,7 +962,7 @@ The alternative is a CEP policy endpoint, which requires the Certificate
 Enrollment Policy role service on the CA:
 
 ```powershell
-.\migration\NDESMigration.ps1 -Restore -Path C:\Staging\ndes `
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes `
     -EnrollmentPolicyUrl https://ca.contoso.com/ADPolicyProvider_CEP_UsernamePassword/service.svc
 ```
 
@@ -1166,13 +1166,13 @@ must keep approval for policy reasons, treat the expiry date as a calendar item.
 
 ```powershell
 # what would be renewed right now (nothing is changed)
-.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
+.\migration\NDES_Scripts.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
 
 # renew anything within a fortnight of expiry, and rebind HTTPS
-.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA
+.\migration\NDES_Scripts.ps1 -Renew -CAConfig CA01\Lab-CA
 
 # register the daily check that runs it as SYSTEM
-.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
+.\migration\NDES_Scripts.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
 ```
 
 ```
@@ -1208,9 +1208,9 @@ answer at 3am. IIS is restarted afterwards — NDES reads the RA certificates at
 so a renewal it never saw is a renewal that does nothing.
 
 The task runs the same script as SYSTEM, from a copy at
-`C:\ProgramData\NDESMigration\NDESMigration.ps1` rather than wherever you ran it from,
+`C:\ProgramData\NDES_Scripts\NDES_Scripts.ps1` rather than wherever you ran it from,
 so cleaning up a temp folder does not silently disable renewal. It logs to
-`C:\NDESMigration\logs`. Remove it with:
+`C:\NDES_Scripts\logs`. Remove it with:
 
 ```powershell
 schtasks /delete /tn "NDES certificate renewal" /f
@@ -1260,7 +1260,7 @@ preflight, and `-Preflight` runs just that and stops:
 
 ```powershell
 # check the target without touching it
-.\migration\NDESMigration.ps1 -Restore -Path C:\Staging\ndes -Preflight
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\Staging\ndes -Preflight
 ```
 
 It is also run automatically at the start of every restore (skip it with
@@ -1386,7 +1386,7 @@ what an install needs:
 ```powershell
 # on a machine that has the ISO or a mounted media drive - elevated
 .\migration\Export-NdesFeatureSource.ps1 -IsoPath D:\en_windows_server_2019.iso `
-    -Destination C:\NDESMigration\sxs
+    -Destination C:\NDES_Scripts\sxs
 ```
 
 It mounts the image, copies `sources\SxS`, checks the file count survived, dismounts,
@@ -1394,7 +1394,7 @@ and prints the value to use on the target:
 
 ```
 == Use it on the target
-     .\NDESMigration.ps1 -Restore -Path <bundle> -FeatureSource C:\NDESMigration\sxs
+     .\NDES_Scripts.ps1 -Restore -Path <bundle> -FeatureSource C:\NDES_Scripts\sxs
 ```
 
 On real Server 2019 media (17763.3650, evaluation, refresh build) `sources\SxS` is
@@ -1417,7 +1417,7 @@ Move the folder however bundles are moved — a share, a USB disk, `robocopy`.
 hand:
 
 ```powershell
-.\migration\NDESMigration.ps1 -Restore -Path C:\NDESMigration\<bundle> `
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\NDES_Scripts\<bundle> `
     -IsoPath D:\en_windows_server_2019.iso
 ```
 
@@ -1469,7 +1469,7 @@ Both checks also run under `-Preflight` and `-Verify`, since the media is the th
 most likely to be wrong before a restore:
 
 ```
-.\migration\NDESMigration.ps1 -Restore -Path <bundle> -IsoPath <iso> -Preflight
+.\migration\NDES_Scripts.ps1 -Restore -Path <bundle> -IsoPath <iso> -Preflight
 ```
 
 ```
@@ -1525,7 +1525,7 @@ edition this server can run. Edition matching anchors on the end of the image na
 
 | Value | What it is |
 | --- | --- |
-| `C:\NDESMigration\sxs` | an `sources\SxS` folder copied from media — the recommended form |
+| `C:\NDES_Scripts\sxs` | an `sources\SxS` folder copied from media — the recommended form |
 | `D:\sources\sxs` | the same, straight off mounted media |
 | `wim:D:\sources\install.wim:2` | a WIM, with the image index after the file name |
 | `C:\mount\Windows` | a mounted image |
@@ -1543,7 +1543,7 @@ surfaces as `0x800F0906` in the middle of the feature step and reads like "no
 internet" rather than "that folder is not a source":
 
 ```
-  [ok]   Feature source: C:\NDESMigration\sxs (SxS folder) - C:\NDESMigration\sxs (312 cab file(s))
+  [ok]   Feature source: C:\NDES_Scripts\sxs (SxS folder) - C:\NDES_Scripts\sxs (312 cab file(s))
 ```
 
 ```
@@ -1637,7 +1637,7 @@ anything:
 
 ```powershell
 # compare this server with a bundle; nothing is written, nothing is prompted
-.\migration\NDESMigration.ps1 -Restore -Path C:\NDESMigration\NDES-20261124-221156 -Verify `
+.\migration\NDES_Scripts.ps1 -Restore -Path C:\NDES_Scripts\NDES-20261124-221156 -Verify `
     -RAEncryptionTemplate CEPEncryption -RASigningTemplate MachineEnrollmentAgent
 ```
 
@@ -1692,7 +1692,7 @@ previous release's behaviour, which looks exactly like a configuration bug. Ever
 run prints its own identity, and the same lines go to the log:
 
 ```
-   Script      : NDESMigration.ps1 (179,301 bytes)
+   Script      : NDES_Scripts.ps1 (179,301 bytes)
    Last write  : 2026-11-24 22:41:07
    SHA256      : 2C0A41E8F7B3D590
    Bundle schema this script writes: 3
