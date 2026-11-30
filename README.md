@@ -1139,6 +1139,42 @@ than guessed; if that cannot be resolved it stops and names the indices availabl
 `-IsoPath` and `-FeatureSource` are mutually exclusive, and neither is used by
 `-Verify` or `-Preflight`, which change nothing.
 
+Before mounting, the ISO is checked in two ways and both are reported:
+
+```
+== Checking 17763.3650.221105-1748.rs5_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso
+   Computing SHA256 of 17763.3650.221105-1748.rs5_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso
+  [ok]   SHA256: hash matches 17763.3650...iso.sha256
+
+== Mounting ...
+  [ok]   Mounted as E:\
+  [ok]   ISO version: 10.0.17763.3650
+           4 image(s): STANDARDCORE, STANDARD, DATACENTERCORE, DATACENTER
+  [warn] Version check: this server is 10.0.17763.4131 and the media is 10.0.17763.3650 - same release, older patch level...
+```
+
+**SHA256** is compared against the `.sha256` file beside the ISO — the format a Mac
+produces, and what most vendors publish:
+
+```
+6dae072e7f78f4ccab74a45341de0d6e2d45c39be25f1f5920a2ab4f51d7bcbb  media.iso
+```
+
+| Result | Meaning | Effect |
+| --- | --- | --- |
+| `Verified` | hash matches the file | continues |
+| `Mismatch` | hash differs | **stops before mounting** — a corrupted or substituted image |
+| `Missing` | no `.sha256` beside it | warns, and prints the computed hash in that same form so you can save it |
+| `Unreadable` | the file is empty or malformed | warns, and prints the computed hash |
+
+The bare-hash form and the `*` binary-mode form are both accepted, and a renamed
+copy still verifies because the hash is what is compared — the name is only
+reported as a note. The hash takes about 18 seconds on a 5 GB image, once.
+
+**The version block** names the media's build and the images it contains, then the
+verdict against this server. Both come from the WIM's own metadata, so no elevation
+is needed to read them.
+
 **The media version is compared with the server's before anything is installed.**
 Windows will not service one release from another release's payload, and reports it
 with an error that names neither. The check turns that into a sentence:

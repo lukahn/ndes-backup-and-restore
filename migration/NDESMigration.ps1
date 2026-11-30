@@ -271,6 +271,10 @@ $script:AppCmd = Join-Path $env:SystemRoot 'System32\inetsrv\appcmd.exe'
 $script:BundleSchemaVersion = 3
 $script:LogFile = $null
 
+# Set when -IsoPath has already compared the media's build with this server's, so
+# the restore does not report the same conclusion twice.
+$script:FeatureSourceVersionChecked = $false
+
 # Identity of the copy that is actually running. Bundles and restores are run from
 # a share, and a stale copy silently produces the previous release's behaviour -
 # which looks exactly like a configuration bug. Stamping the script's own hash
@@ -2580,6 +2584,115 @@ function Mount-IsoFeatureSource {
     }
 }
 
+function Test-IsoChecksum {
+    <#
+        Verifies an ISO against the .sha256 file shipped beside it.
+
+        The file is in sha256sum format - the hash, then the file name - which is
+        what a Mac produces and what most vendors publish:
+
+            8f3a...e21  en_windows_server_2019.iso
+
+        Both the "hash  name" and the "hash *name" (binary-mode) forms are accepted,
+        and the name is not required to match this copy's name, because a download
+        that was renamed has not thereby changed.
+
+        When no .sha256 file is present the hash is still computed and printed in
+        that same format, so one can be saved for next time.
+    #>
+    param([Parameter(Mandatory)][string]$IsoPath)
+
+    $iso = (Resolve-Path -LiteralPath $IsoPath -ErrorAction Stop).Path
+    $name = Split-Path -Leaf $iso
+
+    $candidates = @(
+        ($iso + '.sha256'),
+        ([System.IO.Path]::ChangeExtension($iso, '.sha256'))
+    ) | Select-Object -Unique
+    $checksumFile = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
+    Write-Info ('Computing SHA256 of {0} (this reads the whole file)' -f $name)
+    $hash = $null
+    try {
+        $hash = (Get-FileHash -LiteralPath $iso -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    catch {
+        return [pscustomobject]@{ State = 'Unreadable'; Detail = ("could not hash {0}: {1}" -f $name, $_.Exception.Message) }
+    }
+
+    if (-not $checksumFile) {
+        return [pscustomobject]@{
+            State  = 'Missing'
+            Hash   = $hash
+            File   = $name
+            Detail = ('no .sha256 file beside the ISO, so it could not be verified. The hash is {0}  {1}' -f $hash, $name)
+        }
+    }
+
+    $line = ''
+    try {
+        $line = (Get-Content -LiteralPath $checksumFile -ErrorAction Stop |
+                Where-Object { $_ -match '\S' } | Select-Object -First 1)
+    }
+    catch {
+        return [pscustomobject]@{ State = 'Unreadable'; Hash = $hash; Detail = ("could not read {0}: {1}" -f $checksumFile, $_.Exception.Message) }
+    }
+
+    # An empty file, or one with no content lines, leaves $line null; matching
+    # against it throws rather than reporting anything useful.
+    if ([string]::IsNullOrWhiteSpace([string]$line)) {
+        return [pscustomobject]@{
+            State  = 'Unreadable'
+            Hash   = $hash
+            File   = Split-Path -Leaf $checksumFile
+            Detail = ('{0} is empty, so the ISO could not be verified against it' -f (Split-Path -Leaf $checksumFile))
+        }
+    }
+
+    $match = [regex]::Match([string]$line, '^\s*([0-9A-Fa-f]{64})\s+\*?(.+?)\s*$')
+    if (-not $match.Success) {
+        # Some publishers ship just the hash on its own line.
+        $bare = [regex]::Match(([string]$line).Trim(), '^([0-9A-Fa-f]{64})$')
+        if ($bare.Success) {
+            return [pscustomobject]@{
+                State  = if ($bare.Groups[1].Value -eq $hash) { 'Verified' } else { 'Mismatch' }
+                Hash   = $hash
+                Expect = $bare.Groups[1].Value
+                File   = Split-Path -Leaf $checksumFile
+                Detail = $(if ($bare.Groups[1].Value -eq $hash) { 'hash matches the .sha256 file' }
+                    else { ('hash does not match the .sha256 file (expected {0}, got {1})' -f $bare.Groups[1].Value, $hash) })
+            }
+        }
+        return [pscustomobject]@{
+            State  = 'Unreadable'
+            Hash   = $hash
+            File   = Split-Path -Leaf $checksumFile
+            Detail = ("{0} does not contain a sha256 hash in the expected '<hash>  <filename>' form" -f (Split-Path -Leaf $checksumFile))
+        }
+    }
+
+    $expected = $match.Groups[1].Value
+    $listedName = $match.Groups[2].Value
+    $ok = ($expected -eq $hash)
+    $renamed = ($listedName -ne $name)
+
+    $detail = if ($ok) {
+        if ($renamed) { ('hash matches {0}; it lists {1}, so this copy has been renamed' -f (Split-Path -Leaf $checksumFile), $listedName) }
+        else { ('hash matches {0}' -f (Split-Path -Leaf $checksumFile)) }
+    }
+    else {
+        ('hash does NOT match {0}: expected {1}, got {2}' -f (Split-Path -Leaf $checksumFile), $expected, $hash)
+    }
+
+    return [pscustomobject]@{
+        State  = if ($ok) { 'Verified' } else { 'Mismatch' }
+        Hash   = $hash
+        Expect = $expected
+        File   = Split-Path -Leaf $checksumFile
+        Detail = $detail
+    }
+}
+
 function Get-WimImageInfo {
     <#
         Reads a WIM's image list - index, name and version - without DISM.
@@ -4880,15 +4993,18 @@ function Invoke-Restore {
 
         # A source from another Windows release cannot service this one, and the
         # failure it produces names neither, so compare before the long path runs.
-        $versionCheck = Test-FeatureSourceVersion -Source $featureSource
-        switch ($versionCheck.State) {
-            'Mismatch' {
-                Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn'
-                throw ("The feature source is the wrong Windows release: {0}" -f $versionCheck.Detail)
+        # Skipped when -IsoPath already made and reported this comparison.
+        if (-not $script:FeatureSourceVersionChecked) {
+            $versionCheck = Test-FeatureSourceVersion -Source $featureSource
+            switch ($versionCheck.State) {
+                'Mismatch' {
+                    Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn'
+                    throw ("The feature source is the wrong Windows release: {0}" -f $versionCheck.Detail)
+                }
+                'Older' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
+                'Match' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Ok' }
+                default { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
             }
-            'Older' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
-            'Match' { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Ok' }
-            default { Write-Info ('Feature source version: {0}' -f $versionCheck.Detail) 'Warn' }
         }
 
         # Normalise for the rest of the run, so a quoted path works the same as a
@@ -6295,17 +6411,77 @@ function Test-NdesConfiguration {
 
 if ($Backup) { Invoke-Backup }
 elseif ($Restore) {
-    # An ISO is mounted here rather than inside Invoke-Restore so the dismount
-    # happens for every exit path, including the early returns -Verify and
-    # -Preflight take and a thrown error. Those two change nothing, so the media
-    # is not mounted for them at all.
+    # An ISO is checked, mounted and version-checked here rather than inside
+    # Invoke-Restore so the dismount happens for every exit path, including the
+    # early returns -Verify and -Preflight take and a thrown error. Those two
+    # change nothing, so the media is not touched for them at all.
     if ($IsoPath -and -not $Verify -and -not $Preflight) {
         if ($FeatureSource) {
             throw '-IsoPath and -FeatureSource both name a source. Use one: -IsoPath mounts the media for you, -FeatureSource points at media or a folder that is already available.'
         }
 
+        # --- the media itself ---------------------------------------------
+        Write-Step ('Checking {0}' -f (Split-Path -Leaf $IsoPath))
+
+        $checksum = Test-IsoChecksum -IsoPath $IsoPath
+        switch ($checksum.State) {
+            'Verified' { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Ok' }
+            'Mismatch' {
+                Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
+                throw ('The ISO does not match its .sha256 file, so it was not mounted. Re-download it, or remove {0} if that file is stale.' -f $checksum.File)
+            }
+            'Missing' {
+                Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
+                Write-Info ('  to pin it, save that line as {0}.sha256' -f (Split-Path -Leaf $IsoPath)) 'Warn'
+            }
+            default { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn' }
+        }
+
         $media = Mount-IsoFeatureSource -IsoPath $IsoPath
         try {
+            # --- the release it was built from ----------------------------
+            $mediaBuild = Get-FeatureSourceBuildNumber -Source $media.Source
+            $images = @()
+            if ($media.Source -match '^(?i)wim:(.+):\d+$') {
+                $images = @(Get-WimImages -Path $Matches[1])
+            }
+            else {
+                $wimBeside = Join-Path (Split-Path -Parent $media.Source) 'install.wim'
+                if (Test-Path -LiteralPath $wimBeside) { $images = @(Get-WimImages -Path $wimBeside) }
+            }
+
+            if ($mediaBuild) {
+                Write-Info ('ISO version: {0}' -f $mediaBuild) 'Ok'
+                if ($images.Count -gt 0) {
+                    # Every image shares "Windows Server 2019 "; stripping the common
+                    # prefix leaves the editions, which is the part that differs.
+                    $names = @($images | ForEach-Object { [string]$_.ImageName })
+                    $prefix = $names[0]
+                    foreach ($n in $names) {
+                        while ($prefix -and -not $n.StartsWith($prefix)) { $prefix = $prefix.Substring(0, $prefix.Length - 1) }
+                    }
+                    $short = @($names | ForEach-Object { if ($prefix) { $_.Substring($prefix.Length).Trim() } else { $_ } })
+                    Write-Info ('  {0} image(s): {1}' -f $images.Count, ($short -join ', '))
+                }
+            }
+            else {
+                Write-Info 'ISO version: could not be read from the media' 'Warn'
+            }
+
+            $versionCheck = Test-FeatureSourceVersion -Source $media.Source
+            switch ($versionCheck.State) {
+                'Mismatch' {
+                    Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn'
+                    throw ('The ISO is the wrong Windows release for this server: {0}' -f $versionCheck.Detail)
+                }
+                'Older' { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn' }
+                'Match' { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Ok' }
+                default { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn' }
+            }
+
+            # The comparison has been made and reported, so Invoke-Restore does not
+            # repeat it - but it still validates the path and uses it.
+            $script:FeatureSourceVersionChecked = $true
             $FeatureSource = $media.Source
             Invoke-Restore
         }
