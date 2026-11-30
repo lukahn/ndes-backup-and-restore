@@ -1030,7 +1030,6 @@ on.
 
 The server certificate therefore goes through `certreq` instead. The request ID is
 printed on submission, and the restore waits for it:
-
 ```
 == Requesting server certificate (NDESServer) for ndes.lukahn.internal
   [warn] Request 7 is pending: CA01\Lab-CA has not issued it.
@@ -1052,6 +1051,19 @@ restore stops and says so instead of binding no certificate.
 The subject is asked for in the request and in the SAN (`2.5.29.17`), because a
 template that builds its subject from Active Directory will not add the DNS name
 NDES is reached by.
+
+The template is **not** named in the INF. `certreq -new` resolves a template given
+to it before it builds anything, and reports one it cannot resolve as
+`ERROR_INVALID_DATA (0x8007000d)` - a message that names no template, no CA and no
+cause, and arrives before a request file exists, so there is nothing to inspect. It
+is passed as `-attrib CertificateTemplate:<name>` at submit instead, where the CA
+resolves it against its own published templates and answers with something usable
+(`0x80094800` means it does not offer that template). If the name is not accepted,
+the V2 OID is tried once.
+
+That distinction matters in practice: a restore failed at `-new` with `0x8007000d`
+for both the template name *and* its OID, on a template that `certutil -CATemplates`
+and the AD `msPKI-Cert-Template-OID` attribute both said existed.
 
 ### A subject the CA overrides, or leaves empty
 

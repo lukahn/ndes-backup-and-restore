@@ -4212,11 +4212,11 @@ function Install-RaCertificateViaCertReq {
     # Exportable = FALSE: the key never leaves the machine, which is why no
     # private key has to be exported during a migration.
     #
-    # Prefer the template OID: certreq cannot resolve a name it does not like and
-    # reports only ERROR_INVALID_DATA, which is indistinguishable from a broken INF.
-        $templateRef = $Template
-        $refKind = 'name'
-        Write-Info ("Template reference : {0} ({1})" -f $templateRef, $refKind)
+    # The template is named at submit time, not in the INF: certreq resolves a
+    # template given to -new before it builds anything and reports one it cannot
+    # resolve as ERROR_INVALID_DATA (0x8007000d), which is indistinguishable from a
+    # broken INF. Left to -submit, the CA resolves it and says what it did not like.
+    Write-Info ("Template           : {0}" -f $Template)
 
     $inf = @"
 [NewRequest]
@@ -4228,21 +4228,21 @@ MachineKeySet = TRUE
 ProviderName = "Microsoft Enhanced RSA and AES Cryptographic Provider"
 ProviderType = 24
 RequestType = PKCS10
-CertificateTemplate = $templateRef
 "@
 
+    $templateAttrib = 'CertificateTemplate:{0}' -f $Template
     try {
         Set-Content -LiteralPath $infPath -Value $inf -Encoding ASCII
 
         if (-not $PSCmdlet.ShouldProcess($Template, 'Create key and CSR in the machine store')) { return $null }
 
-        # 1. key + CSR, in the machine store. No CA contact, so the template's
-        #    user/computer capability is not consulted here.
+        # 1. key + CSR, in the machine store. No CA contact and no template
+        #    resolution, so the template's user/computer capability is not consulted
+        #    here - only the CA decides that, at submit.
         # -q matters: without it certreq raises a modal dialog and blocks.
         $certreqOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
-            $why = ("certreq -new failed for template '{0}' (exit {1}) using {2} '{3}'.`n  {4}")
-            throw ($why -f $Template, $LASTEXITCODE, $refKind, $templateRef, $certreqOutput)
+            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $LASTEXITCODE, $certreqOutput, $infPath)
         }
 
         # 2. submit the CSR and write the issued certificate to a file. Done as the
@@ -4260,18 +4260,18 @@ CertificateTemplate = $templateRef
             }
             catch { Write-Info ("Could not grant {0} write access to {1}: {2}" -f $userName, $workRoot, $_.Exception.Message) 'Warn' }
 
-            $submitArgs = @('-q', '-submit', '-config', $CAConfig, $reqPath, $cerPath)
+            $submitArgs = @('-q', '-submit', '-config', $CAConfig, '-attrib', $templateAttrib, $reqPath, $cerPath)
             $process = Start-Process -FilePath $certreq -ArgumentList $submitArgs -Credential $Credential `
                 -Wait -PassThru -WindowStyle Hidden
             $exit = $process.ExitCode
         }
         else {
-            $null = & $certreq -q -submit -config $CAConfig $reqPath $cerPath 2>&1
+            $null = & $certreq -q -submit -config $CAConfig -attrib $templateAttrib $reqPath $cerPath 2>&1
             $exit = $LASTEXITCODE
         }
         if ($exit -ne 0 -or -not (Test-Path -LiteralPath $cerPath)) {
-            throw ("certreq -submit failed for template '{0}' (exit {1}) as {2}." -f $Template, $exit,
-                $(if ($Credential) { $Credential.UserName } else { 'the current user' }))
+            throw ("The CA did not accept the request for template '{0}' on {1} (exit {2}) as {3}. Check the template is published on the CA and that account has Read and Enroll on it." -f `
+                    $Template, $CAConfig, $exit, $(if ($Credential) { $Credential.UserName } else { 'the current user' }))
         }
 
         # 3. install it into the machine store, binding to the key made in step 1.
@@ -5099,11 +5099,13 @@ function Request-NdesServerCertificate {
     $reqPath = Join-Path $workRoot 'servercert.req'
     $cerPath = Join-Path $workRoot 'servercert.cer'
 
-    # The template is given by name, which is what the RA enrolment path uses and
-    # what certreq resolves through the enrolment policy. certreq refuses a name it
-    # cannot resolve with only ERROR_INVALID_DATA (0x8007000d), which reads exactly
-    # like a malformed INF, so the same request is retried once with the published
-    # template OID when AD can supply it.
+    # The template is NOT named in the INF. certreq resolves a template given to
+    # -new before it will build the request, and reports one it cannot resolve as
+    # ERROR_INVALID_DATA (0x8007000d) - indistinguishable from a malformed INF, and
+    # it fails before a request file exists, so nothing can be diagnosed from it.
+    # As a -submit attribute the template is resolved by the CA, which knows its
+    # own templates and says something useful when it does not have one. The name
+    # is tried first, then the V2 OID, which is what a CA publishes internally.
     $templateRefs = @($Template)
     $templateOid = Get-TemplateOid -Template $Template
     if ($templateOid) { $templateRefs += $templateOid }
@@ -5115,10 +5117,9 @@ function Request-NdesServerCertificate {
     try {
         foreach ($file in $reqPath, $cerPath) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
 
-        # 1. key + CSR, in the machine store. No CA contact yet.
-        $newOutput = ''
-        foreach ($templateRef in $templateRefs) {
-            $inf = @"
+        # 1. key + CSR, in the machine store. No CA contact and no template
+        #    resolution, so this can only fail on the INF itself.
+        $inf = @"
 [NewRequest]
 Subject = "CN=$DnsName"
 KeySpec = 1
@@ -5128,38 +5129,40 @@ MachineKeySet = TRUE
 ProviderName = "Microsoft Enhanced RSA and AES Cryptographic Provider"
 ProviderType = 24
 RequestType = PKCS10
-CertificateTemplate = $templateRef
 
 [Extensions]
 2.5.29.17 = "{text}"
 _continue_ = "dns=$DnsName&"
 "@
-            Set-Content -LiteralPath $infPath -Value $inf -Encoding ASCII
-            $newOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
-            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $reqPath)) { break }
-
-            $retryable = ($newOutput -match '0x8007000d|ERROR_INVALID_DATA') -and $templateRef -ne $templateRefs[-1]
-            if (-not $retryable) {
-                throw ("certreq -new failed for template '{0}' (exit {1}).`n  {2}" -f $Template, $LASTEXITCODE, $newOutput)
-            }
-            Write-Info ("certreq could not resolve template '{0}' by name (0x8007000d); retrying with its OID {1}" -f $Template, $templateOid) 'Warn'
-        }
-        if (-not (Test-Path -LiteralPath $reqPath)) {
-            throw ("certreq -new produced no request file for template '{0}'.`n  {1}" -f $Template, $newOutput)
+        Set-Content -LiteralPath $infPath -Value $inf -Encoding ASCII
+        $newOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $reqPath)) {
+            throw ("certreq -new failed (exit {0}).`n  {1}`n  INF: {2}" -f $LASTEXITCODE, $newOutput, $infPath)
         }
 
-        # 2. submit. Whether the CA issued it is decided by the presence of the
-        #    certificate file, not by the exit code: certreq reports a pending
-        #    request as a failure on some builds and as success on others.
-        $submitOutput = (& $certreq -q -submit -config $CAConfig $reqPath $cerPath 2>&1 | Out-String).Trim()
-        $submitExit = $LASTEXITCODE
+        # 2. submit, naming the template here. Whether the CA issued it is decided
+        #    by the presence of the certificate file or a request ID, not by the
+        #    exit code: certreq reports a pending request as a failure on some
+        #    builds and as success on others.
+        $submitOutput = ''
+        $submitExit = 0
         $requestId = $null
-        if ($submitOutput -match '(?im)^\s*RequestId:\s*(\d+)') { $requestId = $Matches[1] }
+        foreach ($templateRef in $templateRefs) {
+            Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+            $submitOutput = (& $certreq -q -submit -config $CAConfig -attrib ('CertificateTemplate:{0}' -f $templateRef) `
+                    $reqPath $cerPath 2>&1 | Out-String).Trim()
+            $submitExit = $LASTEXITCODE
+            $requestId = $null
+            if ($submitOutput -match '(?im)^\s*RequestId:\s*(\d+)') { $requestId = $Matches[1] }
+            if ((Test-Path -LiteralPath $cerPath) -or $requestId) { break }
+            if ($templateRef -eq $templateRefs[-1]) { break }
+            Write-Info ("The CA did not accept template '{0}' by name; retrying with its OID {1}" -f $Template, $templateOid) 'Warn'
+        }
 
         if (-not (Test-Path -LiteralPath $cerPath)) {
             if (-not $requestId) {
-                throw ("certreq -submit returned no certificate and no request ID (exit {0}).`n  {1}`n  Template '{2}' on {3}." -f `
-                        $submitExit, $submitOutput, $Template, $CAConfig)
+                throw ("The CA did not accept the request for template '{0}' on {1} (exit {2}).`n  {3}`n  Check the template is published on the CA (certsrv.msc > Certificate Templates) and that the requesting account has Read and Enroll on it. -Preflight checks both." -f `
+                        $Template, $CAConfig, $submitExit, $submitOutput)
             }
 
             # 3. the request is waiting on the CA. Say so before waiting, because
