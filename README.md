@@ -1028,6 +1028,14 @@ enrolment - it parks the request. `Get-Certificate` reports
 ask the CA about that request again and the run ends on a status nobody can act
 on.
 
+In the CA console this is the Pending Requests folder, and `certutil -view` shows
+the disposition message as **Taken Under Submission** (disposition `5`, Pending).
+That is not a verdict: the request is queued awaiting a decision, and neither
+approved nor rejected. Worth knowing because the wording reads like an error, and
+because nothing about the *requester's* permissions can resolve it — Enroll decides
+who may ask, and Issue and manage certificates decides who may answer, but manager
+approval always holds the request for a human.
+
 The server certificate therefore goes through `certreq` instead. The request ID is
 printed on submission, and the restore waits for it:
 ```
