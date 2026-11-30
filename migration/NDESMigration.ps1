@@ -83,9 +83,11 @@
 .PARAMETER IsoPath
     With -Restore: an ISO to mount and use as the feature source, so nothing has to
     be mounted or copied by hand. Its sources\SxS is used if present; otherwise its
-    install.wim, with the image index matched to this server's edition. The media's
-    build is compared with this server's before anything is installed, and a
-    different Windows release stops the run. Dismounted when the restore ends,
+    install.wim, with the image index matched to this server's edition. The ISO is
+    checked first - SHA256 against a .sha256 file beside it if there is one, then
+    its build against this server's - and a different Windows release stops the run.
+    The check also runs under -Preflight and -Verify, where the media is mounted,
+    examined and dismounted before the checks run. Dismounted when the run ends,
     whether it succeeded or not.
 
 .PARAMETER CAConfig
@@ -121,9 +123,10 @@
 
 .PARAMETER Preflight
     Run only the preflight checks and exit. The checks themselves change nothing -
-    the one exception is a gMSA, which is registered on this host first
-    (Install-ADServiceAccount), because every check about the account depends on
-    it. -WhatIf still prevents that.
+    two exceptions, both of which are undone: a gMSA is registered on this host
+    (Install-ADServiceAccount), because every check about the account depends on it,
+    and -IsoPath is mounted and dismounted so the media can be verified. -WhatIf
+    prevents both.
 
 .PARAMETER SkipPreflight
     Skip the preflight checks. Use when a check is known to fail for a reason
@@ -2904,6 +2907,91 @@ function Test-FeatureSourceVersion {
         Current = $current
         Media   = $media
         Detail  = ("media {0} matches this server {1}" -f $media, $current)
+    }
+}
+
+function Invoke-IsoMediaCheck {
+    <#
+        Everything that can be checked about an ISO before it is relied on: its
+        checksum, the release it was built from, and whether that release can
+        service this server.
+
+        Split out from the dispatch so -Preflight and -Verify can run it too - a
+        preflight that says nothing about the media an operator is about to use is
+        missing the thing most likely to be wrong.
+
+        Returns the mounted image and the source path so the caller controls how
+        long the mount lives: a restore needs it for the whole run, a check does not.
+        A release mismatch is reported and flagged rather than thrown, leaving the
+        caller to decide whether it is fatal.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$IsoPath)
+
+    Write-Step ('Checking {0}' -f (Split-Path -Leaf $IsoPath))
+
+    $checksum = Test-IsoChecksum -IsoPath $IsoPath
+    switch ($checksum.State) {
+        'Verified' { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Ok' }
+        'Mismatch' {
+            Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
+            throw ('The ISO does not match its .sha256 file, so it was not mounted. Re-download it, or remove {0} if that file is stale.' -f $checksum.File)
+        }
+        'Missing' {
+            Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
+            Write-Info ('  to pin it, save that line as {0}.sha256' -f (Split-Path -Leaf $IsoPath)) 'Warn'
+        }
+        default { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn' }
+    }
+
+    $media = Mount-IsoFeatureSource -IsoPath $IsoPath
+    try {
+        $mediaBuild = Get-FeatureSourceBuildNumber -Source $media.Source
+        $images = @()
+        if ($media.Source -match '^(?i)wim:(.+):\d+$') {
+            $images = @(Get-WimImages -Path $Matches[1])
+        }
+        else {
+            $wimBeside = Join-Path (Split-Path -Parent $media.Source) 'install.wim'
+            if (Test-Path -LiteralPath $wimBeside) { $images = @(Get-WimImages -Path $wimBeside) }
+        }
+
+        if ($mediaBuild) {
+            Write-Info ('ISO version: {0}' -f $mediaBuild) 'Ok'
+            if ($images.Count -gt 0) {
+                # Every image shares "Windows Server 2019 "; stripping the common
+                # prefix leaves the editions, which is the part that differs.
+                $names = @($images | ForEach-Object { [string]$_.ImageName })
+                $prefix = $names[0]
+                foreach ($n in $names) {
+                    while ($prefix -and -not $n.StartsWith($prefix)) { $prefix = $prefix.Substring(0, $prefix.Length - 1) }
+                }
+                $short = @($names | ForEach-Object { if ($prefix) { $_.Substring($prefix.Length).Trim() } else { $_ } })
+                Write-Info ('  {0} image(s): {1}' -f $images.Count, ($short -join ', '))
+            }
+        }
+        else {
+            Write-Info 'ISO version: could not be read from the media' 'Warn'
+        }
+
+        $versionCheck = Test-FeatureSourceVersion -Source $media.Source
+        switch ($versionCheck.State) {
+            'Match' { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Ok' }
+            default { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn' }
+        }
+
+        return [pscustomobject]@{
+            Image  = $media.Image
+            Source = $media.Source
+            State  = $versionCheck.State
+            Fatal  = ($versionCheck.State -eq 'Mismatch')
+            Detail = $versionCheck.Detail
+        }
+    }
+    catch {
+        # Mounted but not concluded: do not leave the media attached.
+        try { Dismount-DiskImage -ImagePath $media.Image.ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
+        throw
     }
 }
 
@@ -6411,94 +6499,58 @@ function Test-NdesConfiguration {
 
 if ($Backup) { Invoke-Backup }
 elseif ($Restore) {
-    # An ISO is checked, mounted and version-checked here rather than inside
-    # Invoke-Restore so the dismount happens for every exit path, including the
-    # early returns -Verify and -Preflight take and a thrown error. Those two
-    # change nothing, so the media is not touched for them at all.
-    if ($IsoPath -and -not $Verify -and -not $Preflight) {
+    # The ISO is handled out here rather than inside Invoke-Restore so the media is
+    # dismounted on every exit path - the early returns -Verify and -Preflight take,
+    # and any thrown error. Both of those modes check the media as well: a preflight
+    # that says nothing about the media about to be used would be missing the thing
+    # most likely to be wrong. They just do not need it to stay mounted.
+    $isoSource = $null
+    if ($IsoPath) {
         if ($FeatureSource) {
             throw '-IsoPath and -FeatureSource both name a source. Use one: -IsoPath mounts the media for you, -FeatureSource points at media or a folder that is already available.'
         }
 
-        # --- the media itself ---------------------------------------------
-        Write-Step ('Checking {0}' -f (Split-Path -Leaf $IsoPath))
+        $check = Invoke-IsoMediaCheck -IsoPath $IsoPath
 
-        $checksum = Test-IsoChecksum -IsoPath $IsoPath
-        switch ($checksum.State) {
-            'Verified' { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Ok' }
-            'Mismatch' {
-                Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
-                throw ('The ISO does not match its .sha256 file, so it was not mounted. Re-download it, or remove {0} if that file is stale.' -f $checksum.File)
-            }
-            'Missing' {
-                Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn'
-                Write-Info ('  to pin it, save that line as {0}.sha256' -f (Split-Path -Leaf $IsoPath)) 'Warn'
-            }
-            default { Write-Info ('SHA256: {0}' -f $checksum.Detail) 'Warn' }
-        }
-
-        $media = Mount-IsoFeatureSource -IsoPath $IsoPath
-        try {
-            # --- the release it was built from ----------------------------
-            $mediaBuild = Get-FeatureSourceBuildNumber -Source $media.Source
-            $images = @()
-            if ($media.Source -match '^(?i)wim:(.+):\d+$') {
-                $images = @(Get-WimImages -Path $Matches[1])
-            }
-            else {
-                $wimBeside = Join-Path (Split-Path -Parent $media.Source) 'install.wim'
-                if (Test-Path -LiteralPath $wimBeside) { $images = @(Get-WimImages -Path $wimBeside) }
-            }
-
-            if ($mediaBuild) {
-                Write-Info ('ISO version: {0}' -f $mediaBuild) 'Ok'
-                if ($images.Count -gt 0) {
-                    # Every image shares "Windows Server 2019 "; stripping the common
-                    # prefix leaves the editions, which is the part that differs.
-                    $names = @($images | ForEach-Object { [string]$_.ImageName })
-                    $prefix = $names[0]
-                    foreach ($n in $names) {
-                        while ($prefix -and -not $n.StartsWith($prefix)) { $prefix = $prefix.Substring(0, $prefix.Length - 1) }
-                    }
-                    $short = @($names | ForEach-Object { if ($prefix) { $_.Substring($prefix.Length).Trim() } else { $_ } })
-                    Write-Info ('  {0} image(s): {1}' -f $images.Count, ($short -join ', '))
-                }
-            }
-            else {
-                Write-Info 'ISO version: could not be read from the media' 'Warn'
-            }
-
-            $versionCheck = Test-FeatureSourceVersion -Source $media.Source
-            switch ($versionCheck.State) {
-                'Mismatch' {
-                    Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn'
-                    throw ('The ISO is the wrong Windows release for this server: {0}' -f $versionCheck.Detail)
-                }
-                'Older' { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn' }
-                'Match' { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Ok' }
-                default { Write-Info ('Version check: {0}' -f $versionCheck.Detail) 'Warn' }
-            }
-
-            # The comparison has been made and reported, so Invoke-Restore does not
-            # repeat it - but it still validates the path and uses it.
-            $script:FeatureSourceVersionChecked = $true
-            $FeatureSource = $media.Source
-            Invoke-Restore
-        }
-        finally {
+        if ($Verify -or $Preflight) {
             try {
-                Dismount-DiskImage -ImagePath $media.Image.ImagePath -ErrorAction Stop | Out-Null
-                Write-Info ('Dismounted {0}' -f $media.Image.ImagePath) 'Ok'
+                Dismount-DiskImage -ImagePath $check.Image.ImagePath -ErrorAction Stop | Out-Null
+                Write-Info ('Dismounted {0}' -f $check.Image.ImagePath) 'Ok'
             }
             catch {
-                Write-Info ('Could not dismount {0}: {1}' -f $media.Image.ImagePath, $_.Exception.Message) 'Warn'
-                Write-Info ('Dismount it by hand: Dismount-DiskImage -ImagePath "{0}"' -f $media.Image.ImagePath) 'Warn'
+                Write-Info ('Could not dismount {0}: {1}' -f $check.Image.ImagePath, $_.Exception.Message) 'Warn'
+                Write-Info ('Dismount it by hand: Dismount-DiskImage -ImagePath "{0}"' -f $check.Image.ImagePath) 'Warn'
+            }
+            Write-Info 'The media was checked only; nothing was installed or changed.' 'Ok'
+            if ($check.Fatal) {
+                Write-Info 'A restore with this media would stop at the version check above.' 'Warn'
+            }
+            Invoke-Restore
+        }
+        else {
+            if ($check.Fatal) {
+                try { Dismount-DiskImage -ImagePath $check.Image.ImagePath -ErrorAction SilentlyContinue | Out-Null } catch { }
+                throw ('The ISO is the wrong Windows release for this server: {0}' -f $check.Detail)
+            }
+
+            try {
+                # Already compared and reported, so the restore does not repeat it.
+                $script:FeatureSourceVersionChecked = $true
+                $isoSource = $check.Source
+                $FeatureSource = $isoSource
+                Invoke-Restore
+            }
+            finally {
+                try {
+                    Dismount-DiskImage -ImagePath $check.Image.ImagePath -ErrorAction Stop | Out-Null
+                    Write-Info ('Dismounted {0}' -f $check.Image.ImagePath) 'Ok'
+                }
+                catch {
+                    Write-Info ('Could not dismount {0}: {1}' -f $check.Image.ImagePath, $_.Exception.Message) 'Warn'
+                    Write-Info ('Dismount it by hand: Dismount-DiskImage -ImagePath "{0}"' -f $check.Image.ImagePath) 'Warn'
+                }
             }
         }
-    }
-    elseif ($IsoPath) {
-        Write-Info ('-IsoPath is only used when features are installed, so it was ignored for this run.') 'Warn'
-        Invoke-Restore
     }
     else {
         Invoke-Restore

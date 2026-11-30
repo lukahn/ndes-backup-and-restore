@@ -1175,6 +1175,24 @@ reported as a note. The hash takes about 18 seconds on a 5 GB image, once.
 verdict against this server. Both come from the WIM's own metadata, so no elevation
 is needed to read them.
 
+Both checks also run under `-Preflight` and `-Verify`, since the media is the thing
+most likely to be wrong before a restore:
+
+```
+.\migration\NDESMigration.ps1 -Restore -Path <bundle> -IsoPath <iso> -Preflight
+```
+
+```
+== Preflight only
+  [ok]   Dismounted ...
+  [ok]   The media was checked only; nothing was installed or changed.
+  [warn] A restore with this media would stop at the version check above.
+```
+
+In those modes the media is mounted, examined and dismounted before the preflight
+checks run, and a release mismatch is reported rather than thrown so the rest of the
+preflight still runs. A restore would stop at that same point.
+
 **The media version is compared with the server's before anything is installed.**
 Windows will not service one release from another release's payload, and reports it
 with an error that names neither. The check turns that into a sentence:
