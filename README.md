@@ -374,13 +374,46 @@ payload, which newer builds remove by default - the same caveat the documentatio
 gives, where an offline server needs `\Sources\SxS\`:
 
 ```
-  [warn] Feature installation failed: The source files could not be found (0x800F0954).
-  [warn] Retrying without the .NET 3.5 payload features (NET-Framework-Features, NET-Framework-Core,
-         NET-HTTP-Activation, Web-Net-Ext, WAS-NET-Environment); add them by hand with an alternate
-         source (Sources\SxS) if they are required.
+== Installing roles and features (39)
+  [14:28:03] Started; 39 feature(s) to install, one at a time
+  [14:28:03] Installing ADCS-Device-Enrollment (1/39)
+  [14:28:11]   installed ADCS-Device-Enrollment (7.6s)
+  [14:28:11] Installing WAS (2/39)
+  [14:28:19]   installed WAS (8.2s)
+  ...
+  [14:31:02] Installing NET-Framework-Core (12/39)
+  [14:31:04]   FAILED NET-Framework-Core after 2.1s: The source files could not be found. (0x800F0954)
+  [14:31:04] Installing Web-Net-Ext (13/39)
+  [14:31:09]   installed Web-Net-Ext (5.4s)
+  ...
+  [14:35:40] Finished in 7m 37s; 5 of 39 failed
   [warn] Requested but not installed: NET-Framework-Core, NET-Framework-Features, NET-HTTP-Activation,
          WAS-NET-Environment, Web-Net-Ext
 ```
+
+Every feature is installed by its own `Install-WindowsFeature` call, and each one
+gets a start line and a finish line, both stamped:
+
+```
+  [14:31:04] Installing Web-Net-Ext (13/39)
+  [14:31:09]   installed Web-Net-Ext (5.4s)
+  [14:31:09] Installing WAS-NET-Environment (14/39)
+  [14:31:11]   FAILED WAS-NET-Environment after 1.8s: <the error, on one line>
+```
+
+`Install-WindowsFeature` prints nothing at all while it works, so a single batch
+call is silent for however long the whole set takes - a slow install and a dead
+one look identical, and there is no record of which feature was in flight. The
+per-feature loop answers both: the last line names the feature being installed,
+and the timestamps show whether the gap since the previous line is normal or a
+stall. Order is by name and dependencies are still resolved per call, so the
+result is the same set of features; the cost is a few seconds per call
+re-checking dependencies, against installs measured in tens of seconds each.
+
+It also isolates failure. One bad feature no longer takes the rest of the batch
+down with it, which is why the old "retrying without the .NET 3.5 payload
+features" second pass is gone: the payload features now fail on their own line
+and the other 34 still install.
 
 `-Restore` finishes by checking parity in both directions:
 
@@ -532,13 +565,16 @@ before using it:
 
 ```
 == Installing RSAT-AD-PowerShell (ActiveDirectory module, needed for the gMSA)
-  [ok]   RSAT-AD-PowerShell installed
+  [14:31:52] Installing RSAT-AD-PowerShell
+  [14:32:37]   installed RSAT-AD-PowerShell (45.1s)
   [ok]   ActiveDirectory module imported
 ```
 
-It is skipped when the module is already available, so a second run touches
-nothing. If the install needs a restart, the script says so and stops rather
-than carrying on with a module it cannot load.
+With no `-Source` this one fetches its payload from Windows Update, which on a
+proxied or offline server sits there for minutes - hence the stamps. It is
+skipped when the module is already available, so a second run touches nothing.
+If the install needs a restart, the script says so and stops rather than
+carrying on with a module it cannot load.
 
 `RSAT-AD-PowerShell` is on the list of features a clean NDES build does *not*
 have, so the parity check would normally report it as over-installation. With a

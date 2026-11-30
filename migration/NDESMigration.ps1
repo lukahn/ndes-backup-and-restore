@@ -532,11 +532,16 @@ $script:DefaultServerTemplate = 'NDESServer'
 
 # --------------------------------------------------------------------- output ---
 
+# The log is a record of what the run did, so it is written even under -WhatIf -
+# without -WhatIf:$false every line would be replaced by a "What if: Performing
+# the operation Add Content" message, which is noise in the middle of the output
+# the operator is reading to see what *would* happen.
+
 function Write-Step {
     param([Parameter(Mandatory)][string]$Message)
     Write-Host ''
     Write-Host "== $Message" -ForegroundColor Cyan
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ("`n== {0}" -f $Message) }
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ("`n== {0}" -f $Message) -WhatIf:$false }
 }
 
 function Write-Info {
@@ -544,7 +549,42 @@ function Write-Info {
     $prefix = switch ($Level) { 'Ok' { '  [ok]  ' } 'Warn' { '  [warn]' } default { '  ' } }
     $colour = switch ($Level) { 'Ok' { 'Green' } 'Warn' { 'Yellow' } default { 'Gray' } }
     Write-Host ($prefix + ' ' + $Message) -ForegroundColor $colour
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ($prefix + ' ' + $Message) }
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value ($prefix + ' ' + $Message) -WhatIf:$false }
+}
+
+function Format-Duration {
+    <#
+        Seconds as something a person watching a screen can read: 8.4s, 5m 12s,
+        1h 04m. A raw total ("1873.4s") is the one number in the output that has
+        to be divided in your head before it means anything.
+    #>
+    param([Parameter(Mandatory)][double]$Seconds)
+    if ($Seconds -lt 60) { return ('{0:N1}s' -f $Seconds) }
+    $span = [TimeSpan]::FromSeconds($Seconds)
+    if ($span.TotalMinutes -lt 60) { return ('{0:N0}m {1:00}s' -f [math]::Floor($span.TotalMinutes), $span.Seconds) }
+    return ('{0:N0}h {1:00}m' -f [math]::Floor($span.TotalHours), $span.Minutes)
+}
+
+function Write-Trace {
+    <#
+        A stamped progress line, for steps that take minutes and report nothing
+        while they work. A role install that stalls prints the feature it was on
+        and then nothing, which is the difference between "still going" and "gone"
+        - and Write-Host output that is only flushed when the step ends cannot show
+        that at all.
+
+        Deliberately separate from Write-Info: the timestamp comes first so a
+        timeline reads down the left edge, and progress lines are not the place
+        for the [ok]/[warn] markers the rest of the output uses.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [ValidateSet('Ok', 'Warn', 'Info')][string]$Level = 'Info'
+    )
+    $text = '  [{0:HH:mm:ss}] {1}' -f (Get-Date), $Message
+    $colour = switch ($Level) { 'Ok' { 'Green' } 'Warn' { 'Yellow' } default { 'Gray' } }
+    Write-Host $text -ForegroundColor $colour
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $text -WhatIf:$false }
 }
 
 function Initialize-Log {
@@ -3311,24 +3351,53 @@ function Install-NdesFeatures {
     Write-Step ('Installing roles and features ({0})' -f $all.Count)
 
     # No -IncludeManagementTools: it installs the management tools of *every*
-    # feature in the batch, which is what added the RSAT tree and the IIS 6
+    # feature requested, which is what added the RSAT tree and the IIS 6
     # console. The consoles the reference build has are in the list explicitly.
-    $installArguments = @{ Name = $all; ErrorAction = 'Stop' }
-    if ($FeatureSource) { $installArguments['Source'] = $FeatureSource }
-    try {
-        $result = Install-WindowsFeature @installArguments
-    }
-    catch {
-        $withoutDotNet35 = @($all | Where-Object { $script:PayloadDependentFeatures -notcontains $_ })
-        Write-Info ('Feature installation failed: {0}' -f $_.Exception.Message) 'Warn'
-        Write-Info ('Retrying without the .NET 3.5 payload features ({0}); add them by hand with an alternate source (Sources\SxS) if they are required.' -f (($script:PayloadDependentFeatures | Where-Object { $all -contains $_ }) -join ', ')) 'Warn'
-        $retryArguments = @{ Name = $withoutDotNet35; ErrorAction = 'Stop' }
-        if ($FeatureSource) { $retryArguments['Source'] = $FeatureSource }
-        $result = Install-WindowsFeature @retryArguments
+    #
+    # One feature per call rather than one batch, so that every feature gets a
+    # start and a finish line of its own. Install-WindowsFeature reports nothing
+    # while it works, so a batch that stalls or dies leaves no record of which
+    # feature it was on, and one feature's failure aborts the whole batch - which
+    # is how a single missing .NET 3.5 payload used to cost every feature after it
+    # as well. The price is a few seconds per call re-checking dependencies.
+    $installStarted = Get-Date
+    Write-Trace ('Started; {0} feature(s) to install, one at a time' -f $all.Count)
+
+    $results = @()
+    $failed = @()
+    $index = 0
+    foreach ($name in $all) {
+        $index++
+        Write-Trace ('Installing {0} ({1}/{2})' -f $name, $index, $all.Count)
+        $started = Get-Date
+        $arguments = @{ Name = $name; ErrorAction = 'Stop' }
+        if ($FeatureSource) { $arguments['Source'] = $FeatureSource }
+        try {
+            $result = Install-WindowsFeature @arguments
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            if ($result) { $results += $result }
+            $note = if ($result -and [string]$result.RestartNeeded -eq 'Yes') { ', restart needed' } else { '' }
+            if ($WhatIfPreference) {
+                Write-Trace ('  would install {0} ({1}{2})' -f $name, (Format-Duration $elapsed), $note) 'Ok'
+            }
+            else {
+                Write-Trace ('  installed {0} ({1}{2})' -f $name, (Format-Duration $elapsed), $note) 'Ok'
+            }
+        }
+        catch {
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            $reason = ($_.Exception.Message -replace '\s+', ' ').Trim()
+            Write-Trace ('  FAILED {0} after {1}: {2}' -f $name, (Format-Duration $elapsed), $reason) 'Warn'
+            $failed += $name
+        }
     }
 
-    # Under -WhatIf the cmdlet returns nothing, so $result can be null.
-    if ($result -and $result.RestartNeeded -eq 'Yes') {
+    Write-Trace ('Finished in {0}; {1} of {2} failed' -f `
+            (Format-Duration ((Get-Date) - $installStarted).TotalSeconds), $failed.Count, $all.Count)
+
+    # Under -WhatIf the cmdlet returns nothing, so $results can be empty.
+    $restartNeeded = @($results | Where-Object { $_ -and [string]$_.RestartNeeded -eq 'Yes' })
+    if ($restartNeeded.Count -gt 0) {
         Write-Info 'A restart is required before continuing. Reboot, then re-run -Restore.' 'Warn'
         throw 'Restart required: reboot the server and run -Restore again.'
     }
@@ -4552,22 +4621,29 @@ function Install-NdesAdModule {
     }
     else {
         Write-Step ('Installing {0} (ActiveDirectory module, needed for the gMSA)' -f $feature)
+        # This one can be slow for a reason the others are not: with no -Source it
+        # fetches the payload from Windows Update, which on a proxied or offline
+        # server sits there for minutes. Stamped so that wait is visible as a wait.
+        $started = Get-Date
+        Write-Trace ('Installing {0}' -f $feature)
         try {
             $result = Install-WindowsFeature -Name $feature -ErrorAction Stop
+            $elapsed = ((Get-Date) - $started).TotalSeconds
             if (-not $result.Success) {
-                Write-Info ("{0} did not install (exit code {1}). Install it by hand: Install-WindowsFeature {2}" -f `
-                        $feature, $result.ExitCode, $feature) 'Warn'
+                Write-Trace ('  FAILED {0} after {1}: exit code {2}. Install it by hand: Install-WindowsFeature {3}' -f `
+                        $feature, (Format-Duration $elapsed), $result.ExitCode, $feature) 'Warn'
                 return [pscustomobject]@{ Ready = $false; Installed = $false }
             }
             $installed = $true
-            Write-Info ("{0} installed" -f $feature) 'Ok'
+            Write-Trace ('  installed {0} ({1})' -f $feature, (Format-Duration $elapsed)) 'Ok'
             if ([string]$result.RestartNeeded -eq 'Yes') {
                 Write-Info ("{0} needs a restart before the module can be loaded. Reboot and run the restore again." -f $feature) 'Warn'
                 return [pscustomobject]@{ Ready = $false; Installed = $true }
             }
         }
         catch {
-            Write-Info ("Install-WindowsFeature {0} failed: {1}" -f $feature, $_.Exception.Message) 'Warn'
+            $elapsed = ((Get-Date) - $started).TotalSeconds
+            Write-Trace ('  FAILED {0} after {1}: {2}' -f $feature, (Format-Duration $elapsed), ($_.Exception.Message -replace '\s+', ' ')) 'Warn'
             return [pscustomobject]@{ Ready = $false; Installed = $false }
         }
     }
@@ -5561,7 +5637,7 @@ function Write-DriftLine {
         default { 'Gray' }
     }
     Write-Host $Line -ForegroundColor $colour
-    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $Line }
+    if ($script:LogFile) { Add-Content -LiteralPath $script:LogFile -Value $Line -WhatIf:$false }
 }
 
 function Compare-NdesTargetToBundle {
