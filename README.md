@@ -1020,6 +1020,66 @@ A user-only template is a separate failure (`0x8004e00c
 CONTEXT_E_ROLENOTFOUND`) and needs the source server's template, not a permission
 change.
 
+### When the CA leaves a request pending
+
+A template with **CA certificate manager approval** set does not fail an
+enrolment - it parks the request. `Get-Certificate` reports
+`Status = Pending` and keeps nothing: no CSR, no request ID, so there is no way to
+ask the CA about that request again and the run ends on a status nobody can act
+on.
+
+The server certificate therefore goes through `certreq` instead. The request ID is
+printed on submission, and the restore waits for it:
+
+```
+== Requesting server certificate (NDESServer) for ndes.lukahn.internal
+  [warn] Request 7 is pending: CA01\Lab-CA has not issued it.
+  [warn] A template with CA certificate manager approval set stops here until somebody approves the request. Waiting.
+  [10:41:07] Waiting for request 7 (round 1 of 2, every 10s)
+  [10:41:17]   still pending after 10s
+  ...
+  [warn] Request 7 is still pending after 60 second(s).
+  [warn] Check it in Certification Authority (CA01\Lab-CA) under Pending Requests.
+  Approve the request, then press Enter to check again
+```
+
+Two rounds of six ten-second polls with a prompt in between, so an approval made
+while it waits is collected without a re-run. Each poll is stamped, which is how a
+wait is told apart from a hang. A request that is **denied** stops the wait at
+once rather than polling to the end. If both rounds pass with nothing issued, the
+restore stops and says so instead of binding no certificate.
+
+The subject is asked for in the request and in the SAN (`2.5.29.17`), because a
+template that builds its subject from Active Directory will not add the DNS name
+NDES is reached by.
+
+### A subject the CA overrides, or leaves empty
+
+A machine-capable template builds the subject from Active Directory, so the
+requester cannot choose it. The restore says so and carries on, because the RA
+certificates are found by **template**, not by name:
+
+```
+[warn] signing: the CA issued a certificate with an EMPTY subject, not the requested "CN=NDES-MSCEP-RA, C=AU".
+       Template MachineEnrollmentAgent builds its subject from Active Directory and no subject name format is
+       selected on that tab, so there is no name to build.
+[warn] NDES still works: the RA certificates are found by template, not by name, and this one is published in
+       GetCACert with a blank name. To give it an identity, tick Common name under the Subject Name tab of
+       template MachineEnrollmentAgent.
+```
+
+**You do not have to fix this for NDES to work.** An empty subject is cosmetic: the
+certificate is selected by template and its EKU, and SCEP clients pick the
+encryption certificate by EKU rather than name. It is worth fixing only if you
+want the certificate to be identifiable in `certlm.msc` and in `GetCACert` - tick
+a subject name format (Common name) on the template's **Subject Name** tab.
+
+What it did break was this script, which used to look for RA certificates by
+subject: with an empty subject it found none, re-enrolled another pair on every
+run, and the `certreq` path then failed to see the certificate it had just
+installed. RA certificates are now identified by their **template OID** (read from
+the Certificate Template extension) as well as by subject.
+
 ### Preflight checks
 
 `-WhatIf` answers *what will change*. It does **not** answer *whether it would

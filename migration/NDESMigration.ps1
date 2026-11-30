@@ -271,6 +271,7 @@ $script:SiteName = 'Default Web Site'
 $script:AppPaths = @('/CertSrv/mscep', '/CertSrv/mscep_admin')
 $script:MscepDll = Join-Path $script:MscepPhysicalPath 'mscep.dll'
 $script:AppCmd = Join-Path $env:SystemRoot 'System32\inetsrv\appcmd.exe'
+$script:CertReq = Join-Path $env:SystemRoot 'System32\certreq.exe'
 $script:BundleSchemaVersion = 3
 $script:LogFile = $null
 
@@ -4196,7 +4197,7 @@ function Install-RaCertificateViaCertReq {
         [System.Management.Automation.PSCredential]$Credential
     )
 
-    $certreq = Join-Path $env:SystemRoot 'System32\certreq.exe'
+    $certreq = $script:CertReq
     if (-not (Test-Path -LiteralPath $certreq)) { throw "certreq.exe not found at $certreq" }
     if (-not (Test-Elevated)) { throw 'Creating the RA key in the machine store requires an elevated session.' }
 
@@ -4888,8 +4889,23 @@ function Install-NdesRaCertificates {
     if (-not $Subject) { $Subject = 'CN=NDES-MSCEP-RA, C=AU' }
     $subjectMatch = if ($Subject -match 'CN=([^,]+)') { $Matches[1] } else { 'MSCEP-RA' }
 
-    $existing = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
-        Where-Object { $_.Subject -match [regex]::Escape($subjectMatch) })
+    # Existing RA certificates are found by template as well as by subject, because
+    # a subject is not something the requester can rely on. A template that builds
+    # its subject from Active Directory issues CN=<computer> or - if no name format
+    # is selected on its Subject Name tab - an empty subject, and a subject filter
+    # then finds nothing and enrols another pair on every run. The template OID is
+    # in every AD-enrolled certificate and is what NDES itself selects on.
+    $raOids = @(
+        (Get-TemplateOid -Template $EncryptionTemplate)
+        (Get-TemplateOid -Template $SigningTemplate)
+    ) | Where-Object { $_ } | Sort-Object -Unique
+
+    $existing = @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object {
+            if ($_.Subject -match [regex]::Escape($subjectMatch)) { return $true }
+            if ($raOids.Count -eq 0) { return $false }
+            $oid = Get-CertificateTemplateOid -Certificate $_
+            return [bool]($oid -and $raOids -contains $oid)
+        })
     if ($existing.Count -ge 2 -and -not $Force) {
         Write-Info ("Found {0} existing RA certificate(s) in the machine store" -f $existing.Count)
     }
@@ -5016,9 +5032,19 @@ function Install-NdesRaCertificates {
         # say so instead of leaving a certificate that looks right by thumbprint and
         # wrong everywhere else.
         if ($Subject -and $certificate.Subject -ne $Subject) {
-            Write-Info ('{0}: the CA issued subject "{1}", not the requested "{2}" - template {3} builds the subject from Active Directory, so the subject cannot be supplied by the requester.' -f `
-                    $request.Purpose, $certificate.Subject, $Subject, $request.Name) 'Warn'
-            Write-Info 'The certificate still works for NDES (the template and its EKU are what matter), but it will not match the source server, and GetCACert will publish a differently-named RA certificate.' 'Warn'
+            if ([string]::IsNullOrWhiteSpace($certificate.Subject)) {
+                # Empty is a different failure from "named something else", and the
+                # usual cause is a template whose Subject Name tab has a source
+                # ticked but no name format, so there is nothing to build from.
+                Write-Info ('{0}: the CA issued a certificate with an EMPTY subject, not the requested "{1}". Template {2} builds its subject from Active Directory and no subject name format is selected on that tab, so there is no name to build.' -f `
+                        $request.Purpose, $Subject, $request.Name) 'Warn'
+                Write-Info ('NDES still works: the RA certificates are found by template, not by name, and this one is published in GetCACert with a blank name. To give it an identity, tick Common name under the Subject Name tab of template {0}.' -f $request.Name) 'Warn'
+            }
+            else {
+                Write-Info ('{0}: the CA issued subject "{1}", not the requested "{2}" - template {3} builds the subject from Active Directory, so the subject cannot be supplied by the requester.' -f `
+                        $request.Purpose, $certificate.Subject, $Subject, $request.Name) 'Warn'
+                Write-Info 'The certificate still works for NDES (the template and its EKU are what matter), but it will not match the source server, and GetCACert will publish a differently-named RA certificate.' 'Warn'
+            }
         }
 
         # The SCEP app pool runs as the service account and must read this key.
@@ -5034,11 +5060,176 @@ function Install-NdesRaCertificates {
     }
 }
 
+function Request-NdesServerCertificate {
+    <#
+        Creates the key in the machine store, submits the CSR to the CA, and - if
+        the CA parks the request - waits for it to be issued.
+
+        certreq rather than Get-Certificate, because of what "Pending" leaves
+        behind. Get-Certificate reports Status = Pending and keeps nothing: no
+        CSR, no request ID, so there is no way to ask the CA about that request
+        again. certreq prints the ID on submission and `certreq -retrieve` collects
+        the certificate once the CA issues it, which is what makes "approve it and
+        carry on" possible instead of ending the run on a status the operator can
+        do nothing with.
+
+        Waiting is bounded: two rounds of six ten-second polls, with a prompt in
+        between to check the CA. Every poll is printed with a timestamp, so a wait
+        is distinguishable from a hang.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Template,
+        [Parameter(Mandatory)][string]$DnsName,
+        [Parameter(Mandatory)][string]$CAConfig,
+        # A minute of polling, then a prompt and a second minute. Overridable so the
+        # wait can be exercised without actually waiting.
+        [int]$PollSeconds = 10,
+        [int]$PollAttempts = 6,
+        [int]$Rounds = 2
+    )
+
+    $certreq = $script:CertReq
+    if (-not (Test-Path -LiteralPath $certreq)) { throw "certreq.exe not found at $certreq" }
+
+    $workRoot = Join-Path $env:ProgramData 'ndes-servercert'
+    if (-not (Test-Path -LiteralPath $workRoot)) { New-Item -ItemType Directory -Path $workRoot -Force | Out-Null }
+
+    $infPath = Join-Path $workRoot 'servercert.inf'
+    $reqPath = Join-Path $workRoot 'servercert.req'
+    $cerPath = Join-Path $workRoot 'servercert.cer'
+
+    # The template is given by name, which is what the RA enrolment path uses and
+    # what certreq resolves through the enrolment policy. certreq refuses a name it
+    # cannot resolve with only ERROR_INVALID_DATA (0x8007000d), which reads exactly
+    # like a malformed INF, so the same request is retried once with the published
+    # template OID when AD can supply it.
+    $templateRefs = @($Template)
+    $templateOid = Get-TemplateOid -Template $Template
+    if ($templateOid) { $templateRefs += $templateOid }
+
+    # The SAN is in the request rather than left to the template: NDES is reached by
+    # name, and a template that builds its subject from Active Directory will not
+    # add the DNS name the operator asked for. 2.5.29.17 is the SAN extension, and
+    # the trailing '&' terminates the entry - certreq's INF syntax, not a typo.
+    try {
+        foreach ($file in $reqPath, $cerPath) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+
+        # 1. key + CSR, in the machine store. No CA contact yet.
+        $newOutput = ''
+        foreach ($templateRef in $templateRefs) {
+            $inf = @"
+[NewRequest]
+Subject = "CN=$DnsName"
+KeySpec = 1
+KeyLength = 2048
+Exportable = FALSE
+MachineKeySet = TRUE
+ProviderName = "Microsoft Enhanced RSA and AES Cryptographic Provider"
+ProviderType = 24
+RequestType = PKCS10
+CertificateTemplate = $templateRef
+
+[Extensions]
+2.5.29.17 = "{text}"
+_continue_ = "dns=$DnsName&"
+"@
+            Set-Content -LiteralPath $infPath -Value $inf -Encoding ASCII
+            $newOutput = (& $certreq -new -q $infPath $reqPath 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $reqPath)) { break }
+
+            $retryable = ($newOutput -match '0x8007000d|ERROR_INVALID_DATA') -and $templateRef -ne $templateRefs[-1]
+            if (-not $retryable) {
+                throw ("certreq -new failed for template '{0}' (exit {1}).`n  {2}" -f $Template, $LASTEXITCODE, $newOutput)
+            }
+            Write-Info ("certreq could not resolve template '{0}' by name (0x8007000d); retrying with its OID {1}" -f $Template, $templateOid) 'Warn'
+        }
+        if (-not (Test-Path -LiteralPath $reqPath)) {
+            throw ("certreq -new produced no request file for template '{0}'.`n  {1}" -f $Template, $newOutput)
+        }
+
+        # 2. submit. Whether the CA issued it is decided by the presence of the
+        #    certificate file, not by the exit code: certreq reports a pending
+        #    request as a failure on some builds and as success on others.
+        $submitOutput = (& $certreq -q -submit -config $CAConfig $reqPath $cerPath 2>&1 | Out-String).Trim()
+        $submitExit = $LASTEXITCODE
+        $requestId = $null
+        if ($submitOutput -match '(?im)^\s*RequestId:\s*(\d+)') { $requestId = $Matches[1] }
+
+        if (-not (Test-Path -LiteralPath $cerPath)) {
+            if (-not $requestId) {
+                throw ("certreq -submit returned no certificate and no request ID (exit {0}).`n  {1}`n  Template '{2}' on {3}." -f `
+                        $submitExit, $submitOutput, $Template, $CAConfig)
+            }
+
+            # 3. the request is waiting on the CA. Say so before waiting, because
+            #    the alternative - a silent minute - is indistinguishable from a
+            #    hang, which is the whole complaint this loop exists to answer.
+            Write-Info ("Request {0} is pending: {1} has not issued it." -f $requestId, $CAConfig) 'Warn'
+            if ($submitOutput) { Write-Info ('  ' + (($submitOutput -split "`n") | Select-Object -Last 1).Trim()) 'Warn' }
+            Write-Info 'A template with CA certificate manager approval set stops here until somebody approves the request. Waiting.' 'Warn'
+
+            for ($round = 1; $round -le $Rounds; $round++) {
+                Write-Trace ('Waiting for request {0} (round {1} of {2}, every {3}s)' -f $requestId, $round, $Rounds, $PollSeconds)
+                for ($i = 1; $i -le $PollAttempts; $i++) {
+                    Start-Sleep -Seconds $PollSeconds
+                    $retrieveOutput = (& $certreq -q -retrieve -config $CAConfig $requestId $cerPath 2>&1 | Out-String).Trim()
+                    if ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0) { break }
+                    # A denial will never become a certificate, so stop waiting for it.
+                    if ($retrieveOutput -match '(?i)denied|rejected') {
+                        throw ("Certificate request {0} was denied by the CA ({1}). Fix the template or its permissions and re-run -Restore." -f `
+                                $requestId, $retrieveOutput.TrimEnd('.'))
+                    }
+                    Write-Trace ('  still pending after {0}s' -f ($i * $PollSeconds))
+                }
+                if ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0) { break }
+                if ($round -eq $Rounds) { break }
+
+                Write-Info ('Request {0} is still pending after {1} second(s).' -f $requestId, ($PollAttempts * $PollSeconds)) 'Warn'
+                Write-Info ('Check it in Certification Authority ({0}) under Pending Requests.' -f $CAConfig) 'Warn'
+                Write-Info 'If the template asks for authorised signatures or an RA, approving it will not be enough - check its Issuance Requirements tab.' 'Warn'
+                $null = Read-Host 'Approve the request, then press Enter to check again'
+            }
+
+            if (-not ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0)) {
+                throw ("Certificate request {0} is still pending after {1} second(s) of waiting and a manual check, so there is no certificate to bind. Approve it in Certification Authority under Pending Requests and re-run, or remove the approval requirement from template '{2}'." -f `
+                        $requestId, (($PollAttempts * $PollSeconds) * $Rounds), $Template)
+            }
+            Write-Info ("Request {0} was issued" -f $requestId) 'Ok'
+        }
+
+        # 4. install it into the machine store, binding to the key made in step 1.
+        $null = & $certreq -machine -q -accept $cerPath 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw ("certreq -accept failed for template '{0}' (exit {1})." -f $Template, $LASTEXITCODE)
+        }
+
+        # The thumbprint identifies it whatever subject the CA actually used, which
+        # matters because a template can override the requested subject entirely.
+        $issued = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cerPath)
+        $cert = Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+            Where-Object { $_.Thumbprint -eq $issued.Thumbprint } | Select-Object -First 1
+        if (-not $cert) {
+            throw ("{0} was issued and accepted but is not in LocalMachine\My. Collect it from the CA by its request ID and install it with certreq -machine -accept." -f $issued.Thumbprint)
+        }
+        return $cert
+    }
+    finally {
+        # The CSR and the spent request ID are not secrets, but they are also not
+        # worth keeping - and a stale .cer here would be picked up as "issued" by
+        # the next run.
+        foreach ($file in $infPath, $reqPath, $cerPath) {
+            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+        }
+    }
+}
+
 function Install-NdesServerCertificate {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
         [Parameter(Mandatory)][string]$Template,
-        [Parameter(Mandatory)][string]$DnsName
+        [Parameter(Mandatory)][string]$DnsName,
+        [string]$CAConfig
     )
 
     Write-Step ('Requesting server certificate ({0}) for {1}' -f $Template, $DnsName)
@@ -5055,21 +5246,30 @@ function Install-NdesServerCertificate {
         return $null
     }
 
-    try {
-        $result = Get-Certificate -Template $Template `
-            -SubjectName ("CN={0}" -f $DnsName) `
-            -DnsName $DnsName `
-            -CertStoreLocation 'Cert:\LocalMachine\My' -ErrorAction Stop
+    if ($CAConfig) {
+        $cert = Request-NdesServerCertificate -Template $Template -DnsName $DnsName -CAConfig $CAConfig
     }
-    catch {
-        throw ("Server certificate request failed for template '{0}': {1}" -f $Template, $_.Exception.Message)
-    }
+    else {
+        # Only reachable with no CA configuration at all, which the restore does not
+        # allow - kept so this function still works on its own. Get-Certificate
+        # cannot collect a request the CA leaves pending, so that case still ends in
+        # a status the operator has to act on by hand.
+        Write-Info 'No CA configuration is known, so the request goes through Get-Certificate, which cannot collect a pending request (it keeps no request ID).' 'Warn'
+        try {
+            $result = Get-Certificate -Template $Template `
+                -SubjectName ("CN={0}" -f $DnsName) `
+                -DnsName $DnsName `
+                -CertStoreLocation 'Cert:\LocalMachine\My' -ErrorAction Stop
+        }
+        catch {
+            throw ("Server certificate request failed for template '{0}': {1}" -f $Template, $_.Exception.Message)
+        }
 
-    if ($null -eq $result -or -not $result.Certificate) {
-        throw ("Template '{0}' did not return a certificate (status: {1})." -f $Template, $(if ($result) { $result.Status } else { 'unknown' }))
+        if ($null -eq $result -or -not $result.Certificate) {
+            throw ("Template '{0}' did not return a certificate (status: {1})." -f $Template, $(if ($result) { $result.Status } else { 'unknown' }))
+        }
+        $cert = $result.Certificate
     }
-
-    $cert = $result.Certificate
     try {
         if ($cert.FriendlyName -ne 'NDES web server cert' -and $PSCmdlet.ShouldProcess($cert.Thumbprint, 'Set friendly name')) {
             $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My', 'LocalMachine')
@@ -5499,7 +5699,7 @@ function Invoke-Restore {
 
     $serverCert = $null
     if (-not $SkipServerCertificate) {
-        $serverCert = Install-NdesServerCertificate -Template $serverTemplate -DnsName $dnsName
+        $serverCert = Install-NdesServerCertificate -Template $serverTemplate -DnsName $dnsName -CAConfig $caConfig
         if ($serverCert) { Set-NdesSiteBinding -Certificate $serverCert }
         else { Write-Info 'No server certificate was issued, so no binding was changed' 'Warn' }
     }
