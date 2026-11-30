@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
     Backs up and restores a Network Device Enrollment Service (NDES) configuration
@@ -32,6 +31,30 @@
 
 .PARAMETER Restore
     Rebuild the configuration from a bundle.
+
+.PARAMETER Renew
+    Re-enrol only the certificates that are close to expiry, using the templates they
+    were issued from, and update the HTTPS binding. No features, no app pool, no
+    registry: the certificates are the only part of the configuration with an expiry
+    date. Exits without changing anything when nothing is due.
+
+.PARAMETER RegisterRenewalTask
+    With -Renew: register a daily scheduled task (as SYSTEM) that runs -Renew, then
+    exit. The task exits in a second unless a certificate is within -RenewBeforeDays
+    of expiry, so it costs nothing to run daily - and unlike a task set for one date,
+    it still fires when that date lands on a day the server is off.
+
+.PARAMETER RenewalTaskTime
+    Local time the renewal task runs, HH:mm. Default 03:15.
+
+.PARAMETER RenewBeforeDays
+    Renew at most this many days before expiry. The actual threshold is 15% of the
+    certificate's lifetime, capped at this, so a 30-day certificate renews 4 days out
+    rather than 14. Default 14.
+
+.PARAMETER DnsName
+    With -Renew: the name the renewed server certificate should carry. Defaults to the
+    DNS name in the alternative subject name of the certificate being replaced.
 
 .PARAMETER Path
     Bundle folder. With -Backup, the destination (default
@@ -161,6 +184,17 @@
 
     Runs the read-only preflight checks against the target and exits.
 
+.EXAMPLE
+    .\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
+
+    Shows which certificates are within the renewal window without requesting any.
+
+.EXAMPLE
+    .\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
+
+    Registers a daily task that renews the NDES certificates as SYSTEM shortly before
+    they expire, and keeps the HTTPS binding pointing at the current one.
+
 .NOTES
     Both modes support -WhatIf. Run it once before a real restore to see exactly
     which app pool, applications, registry values, certificate requests and
@@ -174,6 +208,7 @@
     It does NOT need Enterprise Admin, Domain Admin, or any rights on the
     service account's AD object.
 #>
+#Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess = $true, DefaultParameterSetName = 'Backup')]
 param(
     [Parameter(ParameterSetName = 'Backup', Mandatory = $true)]
@@ -181,6 +216,31 @@ param(
 
     [Parameter(ParameterSetName = 'Restore', Mandatory = $true)]
     [switch]$Restore,
+
+    # Re-enrol only the certificates that are close to expiry, using the templates
+    # they were issued from. No features, no IIS, no registry - the certificates are
+    # the only part of the configuration with an expiry date, so they are the only
+    # part that needs a schedule. See -RegisterRenewalTask.
+    [Parameter(ParameterSetName = 'Renew', Mandatory = $true)]
+    [switch]$Renew,
+
+    # Register the daily check that runs -Renew as SYSTEM, and exit.
+    [Parameter(ParameterSetName = 'Renew')]
+    [switch]$RegisterRenewalTask,
+
+    # When the task runs. Daily, and it exits in a second unless something is due.
+    [Parameter(ParameterSetName = 'Renew')]
+    [string]$RenewalTaskTime = '03:15',
+
+    # Renew this many days before expiry, at most. A shorter certificate renews
+    # proportionally earlier rather than a day after it was issued.
+    [Parameter(ParameterSetName = 'Renew')]
+    [int]$RenewBeforeDays = 14,
+
+    # The name the renewed server certificate should carry. Defaults to the DNS name
+    # on the certificate being replaced.
+    [Parameter(ParameterSetName = 'Renew')]
+    [string]$DnsName,
 
     [Parameter(ParameterSetName = 'Backup')]
     [Parameter(ParameterSetName = 'Restore')]
@@ -190,6 +250,7 @@ param(
     [string]$FromCapture,
 
     [Parameter(ParameterSetName = 'Restore')]
+    [Parameter(ParameterSetName = 'Renew')]
     [string]$ServiceAccount,
 
     [Parameter(ParameterSetName = 'Restore')]
@@ -204,6 +265,7 @@ param(
     [string[]]$Spn,
 
     [Parameter(ParameterSetName = 'Restore')]
+    [Parameter(ParameterSetName = 'Renew')]
     [string]$CAConfig,
 
     [Parameter(ParameterSetName = 'Restore')]
@@ -216,9 +278,11 @@ param(
     [string]$EnrollmentPolicyUrl,
 
     [Parameter(ParameterSetName = 'Restore')]
+    [Parameter(ParameterSetName = 'Renew')]
     [string]$ServerCertificateTemplate,
 
     [Parameter(ParameterSetName = 'Restore')]
+    [Parameter(ParameterSetName = 'Renew')]
     [switch]$SkipRACertificates,
 
     # Alternate source for features whose payload this build does not carry
@@ -598,8 +662,8 @@ function Initialize-Log {
     param([Parameter(Mandatory)][string]$Directory)
     if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Path $Directory -Force | Out-Null }
     $script:LogFile = Join-Path $Directory ('ndesmigration-{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
-    Add-Content -LiteralPath $script:LogFile -Value ("NDESMigration on {0} at {1:o}" -f $env:COMPUTERNAME, (Get-Date))
-    Add-Content -LiteralPath $script:LogFile -Value ("Script: {0} ({1:o}) sha256 {2}" -f $script:ScriptPath, $script:ScriptBuilt, $script:ScriptHash)
+    Add-Content -LiteralPath $script:LogFile -Value ("NDESMigration on {0} at {1:o}" -f $env:COMPUTERNAME, (Get-Date)) -WhatIf:$false
+    Add-Content -LiteralPath $script:LogFile -Value ("Script: {0} ({1:o}) sha256 {2}" -f $script:ScriptPath, $script:ScriptBuilt, $script:ScriptHash) -WhatIf:$false
 }
 
 function Write-ScriptIdentity {
@@ -7083,9 +7147,285 @@ function Test-NdesConfiguration {
     return $failures
 }
 
+# ----------------------------------------------------------------- renewal ---
+
+function Get-RenewalThresholdDays {
+    <#
+        How early to renew, from the certificate's own lifetime: a fortnight for a
+        yearly certificate, proportionally less for a shorter one, so a 30-day
+        certificate is not renewed the day after it is issued.
+
+        This is deliberately a threshold checked on a schedule rather than a task
+        triggered on one date. A date trigger fires once, and if the server is off -
+        or the request parks for approval and nobody looks - nothing else happens.
+    #>
+    param($Certificate, [int]$MaximumDays = 14)
+
+    if (-not $Certificate) { return $MaximumDays }
+    $lifetime = ($Certificate.NotAfter - $Certificate.NotBefore).TotalDays
+    if ($lifetime -le 0) { return $MaximumDays }
+
+    $proportional = [int][math]::Floor($lifetime * 0.15)
+    if ($proportional -lt 1) { return 1 }
+    if ($proportional -gt $MaximumDays) { return $MaximumDays }
+    return $proportional
+}
+
+function Test-CertificateRenewalDue {
+    param($Certificate, [int]$MaximumDays = 14)
+
+    if (-not $Certificate) { return $true }   # missing counts as due
+    $days = Get-RenewalThresholdDays -Certificate $Certificate -MaximumDays $MaximumDays
+    return ($Certificate.NotAfter -le (Get-Date).AddDays($days))
+}
+
+function Get-TemplateNameFromOid {
+    <#
+        The reverse of Get-TemplateOid, so a renewal can ask for the template the
+        existing certificate was issued from instead of being told its name. That
+        matters for a task nobody is watching.
+    #>
+    param([Parameter(Mandatory)][string]$Oid)
+
+    try {
+        $naming = Get-DirectoryNamingContexts
+        $base = "CN=Certificate Templates,CN=Public Key Services,CN=Services,$($naming.Configuration)"
+        $result = Find-DirectoryObject -Base $base `
+            -Filter ("(&(objectClass=pKICertificateTemplate)(msPKI-Cert-Template-OID={0}))" -f (ConvertTo-LdapFilterValue $Oid)) `
+            -Properties @('cn')
+        $name = [string](Get-ResultFirstProperty -SearchResult $result -Name 'cn')
+        if ($name) { return $name }
+    }
+    catch { }
+    return $null
+}
+
+function Get-NdesServerCertificate {
+    <# The certificate the HTTPS binding belongs to, as opposed to an RA one. #>
+    return @(Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+        Where-Object { $_.FriendlyName -match 'NDES' -and $_.Subject -notmatch 'MSCEP-RA' } |
+        Sort-Object NotAfter -Descending | Select-Object -First 1)
+}
+
+function Get-CertificateDnsName {
+    <# The first DNS name in a certificate's alternative subject name. #>
+    param([Parameter(Mandatory)]$Certificate)
+
+    foreach ($extension in $Certificate.Extensions) {
+        if ($extension.Oid.Value -ne '2.5.29.17') { continue }
+        $san = $extension -as [System.Security.Cryptography.X509Certificates.X509SubjectAlternativeNameExtension]
+        if ($san) {
+            foreach ($name in $san.EnumerateDnsNames()) { if ($name) { return $name } }
+        }
+    }
+    return $null
+}
+
+function Invoke-Renewal {
+    <#
+        Re-enrols the NDES certificates that are close to expiry, and nothing else.
+
+        Separate from -Restore because a renewal is not a rebuild: no features, no
+        app pool, no registry. The certificates are the only part of the
+        configuration with an expiry date, so they are the only part that needs
+        touching on a schedule - and the templates come from the certificates and
+        the MSCEP registry rather than from a bundle, so this works on a server whose
+        bundle has long since been archived.
+
+        The RA certificates are renewed on the same pass. They expire too, and an
+        expired one stops SCEP working just as surely as an expired server
+        certificate stops HTTPS: NDES signs and encrypts with them.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)][string]$CAConfig,
+        [string]$ServerTemplate,
+        [string]$DnsName,
+        [int]$RenewBeforeDays = 14,
+        [switch]$SkipRACertificates,
+        [string]$ServiceAccount
+    )
+
+    Assert-Elevated
+
+    $serverCert = Get-NdesServerCertificate
+    $raCerts = @(Get-RaCertificates)
+
+    # The template the current server certificate came from, unless one was given.
+    if (-not $ServerTemplate -and $serverCert) {
+        $oid = Get-CertificateTemplateOid -Certificate $serverCert
+        if ($oid) { $ServerTemplate = Get-TemplateNameFromOid -Oid $oid }
+    }
+    if (-not $ServerTemplate) { $ServerTemplate = $script:DefaultServerTemplate }
+
+    # The name to ask for: the one the certificate already answers to, so a renewal
+    # cannot quietly rename the service.
+    if (-not $DnsName) {
+        if ($serverCert) { $DnsName = Get-CertificateDnsName -Certificate $serverCert }
+    }
+    if (-not $DnsName) {
+        $suffix = ''
+        try { $suffix = [string](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).Domain } catch { }
+        $DnsName = if ($suffix) { '{0}.{1}' -f $env:COMPUTERNAME, $suffix } else { $env:COMPUTERNAME }
+    }
+
+    # The RA templates come from the live MSCEP registry, which is what NDES itself
+    # reads - not from a bundle that may no longer exist.
+    $mscep = Get-ItemProperty -LiteralPath $script:MSCEPKeyPath -ErrorAction SilentlyContinue
+    $encryptionTemplate = if ($mscep -and $mscep.EncryptionTemplate) { [string]$mscep.EncryptionTemplate } else { $script:DefaultEncryptionTemplate }
+    $signingTemplate = if ($mscep -and $mscep.SignatureTemplate) { [string]$mscep.SignatureTemplate } else { $script:DefaultSigningTemplate }
+
+    $serverDue = Test-CertificateRenewalDue -Certificate $serverCert -MaximumDays $RenewBeforeDays
+    $raDue = $false
+    if (-not $SkipRACertificates) {
+        # Due if either purpose is missing or close to expiry: the pair is renewed
+        # together, because a signing certificate that outlives its encryption
+        # partner by a year is a question nobody wants to answer at 3am.
+        if ($raCerts.Count -lt 2) { $raDue = $true }
+        else {
+            foreach ($certificate in $raCerts) {
+                if (Test-CertificateRenewalDue -Certificate $certificate -MaximumDays $RenewBeforeDays) { $raDue = $true; break }
+            }
+        }
+    }
+
+    Write-Step 'Certificate renewal'
+    if ($serverCert) {
+        Write-Info ('Server certificate : {0}, expires {1:yyyy-MM-dd} ({2} day(s))' -f `
+                $serverCert.Thumbprint, $serverCert.NotAfter, [int]($serverCert.NotAfter - (Get-Date)).TotalDays)
+        Write-Info ('Renew when within  : {0} day(s) of expiry' -f (Get-RenewalThresholdDays -Certificate $serverCert -MaximumDays $RenewBeforeDays))
+    }
+    else { Write-Info 'Server certificate : none in LocalMachine\My' 'Warn' }
+    foreach ($certificate in $raCerts) {
+        Write-Info ('RA certificate     : {0}, expires {1:yyyy-MM-dd} ({2} day(s))' -f `
+                $certificate.Thumbprint, $certificate.NotAfter, [int]($certificate.NotAfter - (Get-Date)).TotalDays)
+    }
+    if ($raCerts.Count -eq 0) { Write-Info 'RA certificates    : none in LocalMachine\My' 'Warn' }
+
+    if (-not $serverDue -and -not $raDue) {
+        Write-Info 'Nothing is close enough to expiry; no request made' 'Ok'
+        return
+    }
+
+    # Renewal means re-enrolling, and the enrolment helpers skip what is already
+    # present unless -Force is set. This assignment is local to this function, which
+    # is the scope those helpers read it from.
+    $Force = $true
+    $renewed = $false
+
+    if ($serverDue) {
+        Write-Step ('Renewing the server certificate ({0} for {1})' -f $ServerTemplate, $DnsName)
+        $cert = Install-NdesServerCertificate -Template $ServerTemplate -DnsName $DnsName -CAConfig $CAConfig
+        if ($cert) {
+            if ($PSCmdlet.ShouldProcess('0.0.0.0:443', 'Bind the renewed certificate')) {
+                Set-NdesSiteBinding -Certificate $cert
+            }
+            $renewed = $true
+        }
+        else { Write-Info 'The server certificate was not renewed' 'Warn' }
+    }
+
+    if ($raDue) {
+        Write-Step 'Renewing the RA certificates'
+        $raSubject = 'CN=NDES-MSCEP-RA, C=AU'
+        $keyReader = $ServiceAccount
+        if (-not $keyReader) {
+            # The SCEP app pool runs as this account and must read the new keys; it
+            # is the identity that mattered when they were first enrolled. Only a
+            # specific user identity has a key container to be granted anything on -
+            # ApplicationPoolIdentity, NetworkService and LocalSystem do not.
+            try {
+                $pool = Get-AppPoolIdentity -AppPool $script:AppPoolName
+                if ($pool -and $pool.IdentityType -eq 'SpecificUser' -and $pool.UserName) { $keyReader = $pool.UserName }
+            }
+            catch { }
+        }
+        Install-NdesRaCertificates -EncryptionTemplate $encryptionTemplate -SigningTemplate $signingTemplate `
+            -Subject $raSubject -CAConfig $CAConfig -GrantKeyReadTo $keyReader
+        $renewed = $true
+    }
+
+    if ($renewed) {
+        # NDES reads the RA certificates when it starts, so a renewal it never saw is
+        # a renewal that does nothing.
+        if ($PSCmdlet.ShouldProcess('IIS', 'Restart so NDES picks up the renewed certificates')) {
+            Write-Step 'Restarting IIS'
+            $null = Invoke-NativeCapture -FilePath 'iisreset.exe' -Arguments @('/restart')
+            Write-Info 'IIS restarted' 'Ok'
+        }
+        Write-Info 'Renewal complete' 'Ok'
+    }
+}
+
+function Register-NdesRenewalTask {
+    <#
+        Registers the daily check that keeps the certificates alive.
+
+        The task runs the same script with -Renew, as SYSTEM: that is the identity the
+        certificates were enrolled with, so a renewal produces the same request the
+        restore would. It runs daily rather than on one date because the script exits
+        in a second when nothing is due, and a date trigger that lands on a Sunday
+        when the server is off is a renewal that never happens.
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory)][string]$CAConfig,
+        [string]$Time = '03:15',
+        [int]$RenewBeforeDays = 14
+    )
+
+    Assert-Elevated
+
+    # A copy, so the task does not depend on the folder this was run from: scripts
+    # get run from temp shares, and a renewal that cannot find its own file fails
+    # silently at 3am.
+    $installRoot = 'C:\ProgramData\NDESMigration'
+    if (-not (Test-Path -LiteralPath $installRoot)) { New-Item -ItemType Directory -Path $installRoot -Force | Out-Null }
+    $copy = Join-Path $installRoot 'NDESMigration.ps1'
+    if ($script:ScriptPath -and (Test-Path -LiteralPath $script:ScriptPath)) {
+        Copy-Item -LiteralPath $script:ScriptPath -Destination $copy -Force
+        Write-Info ('Script copy        : {0}' -f $copy) 'Ok'
+    }
+    else { throw "Cannot locate the running script to copy ($($script:ScriptPath))." }
+
+    $taskName = 'NDES certificate renewal'
+    $psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Renew -CAConfig "{1}" -RenewBeforeDays {2}' -f $copy, $CAConfig, $RenewBeforeDays
+
+    if (-not $PSCmdlet.ShouldProcess($taskName, 'Register the daily renewal task')) { return }
+
+    $create = Invoke-NativeCapture -FilePath 'schtasks.exe' -Arguments @(
+        '/create', '/tn', $taskName, '/tr', ('"{0}" {1}' -f $psExe, $arguments),
+        '/sc', 'daily', '/st', $Time, '/ru', 'SYSTEM', '/rl', 'HIGHEST', '/f')
+    if ($create.ExitCode -ne 0) {
+        throw ("Could not register the renewal task: {0}" -f $create.Output)
+    }
+
+    Write-Info ('Task registered    : {0}, daily at {1}, as SYSTEM' -f $taskName, $Time) 'Ok'
+    Write-Info ('It exits immediately unless a certificate is within {0} day(s) of expiry' -f $RenewBeforeDays)
+    Write-Info ('Remove it with     : schtasks /delete /tn "{0}" /f' -f $taskName)
+}
+
 # ---------------------------------------------------------------------- main ---
 
 if ($Backup) { Invoke-Backup }
+elseif ($Renew) {
+    if (-not $CAConfig) {
+        throw '-Renew needs -CAConfig (CAHost\CAName): a renewal is a fresh request, and the CA has to be named.'
+    }
+
+    $logRoot = 'C:\NDESMigration\logs'
+    Initialize-Log -Directory $logRoot | Out-Null
+    Write-ScriptIdentity
+
+    if ($RegisterRenewalTask) {
+        Register-NdesRenewalTask -CAConfig $CAConfig -Time $RenewalTaskTime -RenewBeforeDays $RenewBeforeDays
+    }
+    else {
+        Invoke-Renewal -CAConfig $CAConfig -ServerTemplate $ServerCertificateTemplate -DnsName $DnsName `
+            -RenewBeforeDays $RenewBeforeDays -SkipRACertificates:$SkipRACertificates -ServiceAccount $ServiceAccount
+    }
+}
 elseif ($Restore) {
     # The ISO is handled out here rather than inside Invoke-Restore so the media is
     # dismounted on every exit path - the early returns -Verify and -Preflight take,

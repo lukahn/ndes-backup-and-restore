@@ -1104,7 +1104,6 @@ only refusing to answer — so that message is reported as a read-permission pro
 never as a denial.
 
 ### Renewal: what has to be true for it to be automatic
-
 The server certificate is an ordinary machine certificate, renewed by the Certificate
 Services Client at about 80% of its lifetime — **but only if the template allows it**.
 Being *issued* is not the same as being *renewable*: a certificate enrolled by a
@@ -1127,6 +1126,70 @@ With manager approval on — the state this restore ran into — renewal is manu
 renewal request sits in Pending Requests until it is approved, and if nobody notices,
 HTTPS on the NDES server stops working when the certificate expires. If the template
 must keep approval for policy reasons, treat the expiry date as a calendar item.
+
+### Renewing them on a schedule
+
+`-Renew` does that job, and `-RegisterRenewalTask` arranges for it to happen:
+
+```powershell
+# what would be renewed right now (nothing is changed)
+.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -WhatIf
+
+# renew anything within a fortnight of expiry, and rebind HTTPS
+.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA
+
+# register the daily check that runs it as SYSTEM
+.\migration\NDESMigration.ps1 -Renew -CAConfig CA01\Lab-CA -RegisterRenewalTask
+```
+
+```
+== Certificate renewal
+  Server certificate : 9A3F…, expires 2027-11-30 (365 day(s))
+  Renew when within  : 14 day(s) of expiry
+  RA certificate     : 4C71…, expires 2027-11-30 (365 day(s))
+  RA certificate     : 71B0…, expires 2027-11-30 (365 day(s))
+  Nothing is close enough to expiry; no request made
+```
+
+**The threshold comes from the certificate's own lifetime** — a fortnight for a yearly
+certificate, 15% of a shorter one, so a 30-day certificate is not renewed the day
+after it is issued. `-RenewBeforeDays` sets the ceiling.
+
+**It is a daily check, not a task on one date.** The script exits in a second when
+nothing is due, so running it daily costs nothing; a date trigger that falls on a day
+the server is off, or a request that parks for approval nobody sees, is a renewal that
+never happens.
+
+`-Renew` is not a rebuild. It touches only the certificates: no features, no app pool,
+no registry, and it reads what it needs from the machine — the RA templates from the
+MSCEP registry, the server template from the certificate it is replacing (its
+Certificate Template extension, resolved back to a name in AD), and the DNS name from
+the current certificate's SAN. So it works on a server whose bundle was archived long
+ago.
+
+**The RA certificates are renewed on the same pass.** They expire too, and an expired
+one stops SCEP working just as surely as an expired server certificate stops HTTPS:
+NDES signs and encrypts with them. Both purposes are renewed together, because a
+signing certificate that outlives its encryption partner is a question nobody wants to
+answer at 3am. IIS is restarted afterwards — NDES reads the RA certificates at startup,
+so a renewal it never saw is a renewal that does nothing.
+
+The task runs the same script as SYSTEM, from a copy at
+`C:\ProgramData\NDESMigration\NDESMigration.ps1` rather than wherever you ran it from,
+so cleaning up a temp folder does not silently disable renewal. It logs to
+`C:\NDESMigration\logs`. Remove it with:
+
+```powershell
+schtasks /delete /tn "NDES certificate renewal" /f
+```
+
+Two things to state plainly. A renewal is a **fresh request with a new key**, not a
+same-key renewal, so the certificate is a new object with a new thumbprint — which is
+why the HTTPS binding is updated in the same run rather than left pointing at the old
+one. And if the template still requires manager approval, the scheduled request parks
+in Pending Requests exactly as the restore's did: the task will keep checking, and
+will collect the certificate once somebody approves it, but nothing approves it for
+you.
 
 ### A subject the CA overrides, or leaves empty
 
