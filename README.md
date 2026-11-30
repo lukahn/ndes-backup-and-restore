@@ -376,6 +376,7 @@ gives, where an offline server needs `\Sources\SxS\`:
 ```
 == Installing roles and features (39)
   [14:28:03] Started; 39 feature(s) to install, one at a time
+  [14:28:03] Source: E:\sources\sxs (from ISO 17763.3650.221105-1748.rs5_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso)
   [14:28:03] Installing ADCS-Device-Enrollment (1/39)
   [14:28:11]   installed ADCS-Device-Enrollment (7.6s)
   [14:28:11] Installing WAS (2/39)
@@ -390,6 +391,13 @@ gives, where an offline server needs `\Sources\SxS\`:
   [warn] Requested but not installed: NET-Framework-Core, NET-Framework-Features, NET-HTTP-Activation,
          WAS-NET-Environment, Web-Net-Ext
 ```
+
+The `Source:` line names where the payload is coming from, because it decides what a
+failure means: from Microsoft's media, `0x800F0954` is a package that media does not
+carry; with no source, it is a feature this build does not have and a source that was
+never given. It distinguishes the three cases - `(from ISO <name>)` when `-IsoPath`
+supplied the drive letter, `(from -FeatureSource)` for a folder or mounted media
+supplied by hand, and `none given` otherwise.
 
 Every feature is installed by its own `Install-WindowsFeature` call, and each one
 gets a start line and a finish line, both stamped:
@@ -566,15 +574,22 @@ before using it:
 ```
 == Installing RSAT-AD-PowerShell (ActiveDirectory module, needed for the gMSA)
   [14:31:52] Installing RSAT-AD-PowerShell
+  [14:31:52]   source: E:\sources\sxs (from ISO 17763.3650.221105-1748.rs5_release_svc_refresh_SERVER_EVAL_x64FRE_en-us.iso)
+  [14:31:54]   not in the feature source (The source files could not be found. (0x800F0954)); retrying from this server and Windows Update
   [14:32:37]   installed RSAT-AD-PowerShell (45.1s)
   [ok]   ActiveDirectory module imported
 ```
 
-With no `-Source` this one fetches its payload from Windows Update, which on a
-proxied or offline server sits there for minutes - hence the stamps. It is
-skipped when the module is already available, so a second run touches nothing.
-If the install needs a restart, the script says so and stops rather than
-carrying on with a module it cannot load.
+This is the one install that differs from the rest in two ways. It **tries the
+feature source first and falls back** if the feature is not in it: a `sources\SxS`
+export carries only the payload the media itself was short of - IE and the .NET 3.5
+group - and never RSAT, so insisting on the source would turn a working install into
+`0x800F0954`. And with no source at all it fetches from Windows Update, which on a
+proxied or offline server sits there for minutes - hence the stamps, and the
+`retrying` line that shows which of the two actually happened. It is skipped when
+the module is already available, so a second run touches nothing. If the install
+needs a restart, the script says so and stops rather than carrying on with a module
+it cannot load.
 
 `RSAT-AD-PowerShell` is on the list of features a clean NDES build does *not*
 have, so the parity check would normally report it as over-installation. With a
@@ -1020,6 +1035,11 @@ preflight, and `-Preflight` runs just that and stops:
 It is also run automatically at the start of every restore (skip it with
 `-SkipPreflight`). Any `FAIL` stops the restore before the first change.
 
+"Read-only" has two deliberate exceptions, both of which leave the server as they
+found it: a gMSA is registered on the host before the checks that depend on it
+(`Install-ADServiceAccount`, which is what makes the account usable at all), and
+`-IsoPath` media is mounted, examined and dismounted before the checks run.
+
 | Phase | Checks |
 | --- | --- |
 | Host | elevated, OS version, domain-joined, PKI module, IIS present |
@@ -1172,8 +1192,9 @@ It mounts the image, uses its `sources\SxS`, and dismounts when the run ends —
 including when it fails. Media without `sources\SxS` falls back to its
 `install.wim`, with the image index matched against this server's edition rather
 than guessed; if that cannot be resolved it stops and names the indices available.
-`-IsoPath` and `-FeatureSource` are mutually exclusive, and neither is used by
-`-Verify` or `-Preflight`, which change nothing.
+`-IsoPath` and `-FeatureSource` are mutually exclusive. `-Preflight` and `-Verify`
+mount, check and dismount the media without installing anything from it - see
+[preflight checks](#preflight-checks).
 
 Before mounting, the ISO is checked in two ways and both are reported:
 

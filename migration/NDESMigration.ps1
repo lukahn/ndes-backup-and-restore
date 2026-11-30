@@ -278,6 +278,12 @@ $script:LogFile = $null
 # the restore does not report the same conclusion twice.
 $script:FeatureSourceVersionChecked = $false
 
+# The ISO this run is installing from, when it is the feature source. Kept apart
+# from -FeatureSource because the feature install quotes where its payload comes
+# from, and "D:\sources\sxs" alone does not say that the operator's ISO is the
+# thing behind that drive letter.
+$script:FeatureSourceIsoPath = $null
+
 # Identity of the copy that is actually running. Bundles and restores are run from
 # a share, and a stale copy silently produces the previous release's behaviour -
 # which looks exactly like a configuration bug. Stamping the script's own hash
@@ -3363,6 +3369,23 @@ function Install-NdesFeatures {
     $installStarted = Get-Date
     Write-Trace ('Started; {0} feature(s) to install, one at a time' -f $all.Count)
 
+    # Name the payload source, because it changes what a failure means. From
+    # Microsoft's media, 0x800F0954 is a missing package in that media; from this
+    # server's own store, it is a feature the build does not carry and a source
+    # that was not given. The ISO is named as well as the folder it mounted to -
+    # "D:\sources\sxs" on its own does not say which of the two was supplied.
+    if ($FeatureSource) {
+        if ($script:FeatureSourceIsoPath) {
+            Write-Trace ('Source: {0} (from ISO {1})' -f $FeatureSource, (Split-Path -Leaf $script:FeatureSourceIsoPath))
+        }
+        else {
+            Write-Trace ('Source: {0} (from -FeatureSource)' -f $FeatureSource)
+        }
+    }
+    else {
+        Write-Trace 'Source: none given; the payload comes from this server, and anything it does not carry (the .NET 3.5 group) needs Windows Update'
+    }
+
     $results = @()
     $failed = @()
     $index = 0
@@ -4626,8 +4649,26 @@ function Install-NdesAdModule {
         # server sits there for minutes. Stamped so that wait is visible as a wait.
         $started = Get-Date
         Write-Trace ('Installing {0}' -f $feature)
+        if ($FeatureSource) {
+            Write-Trace ('  source: {0}{1}' -f $FeatureSource, $(if ($script:FeatureSourceIsoPath) { ' (from ISO {0})' -f (Split-Path -Leaf $script:FeatureSourceIsoPath) } else { '' }))
+        }
         try {
-            $result = Install-WindowsFeature -Name $feature -ErrorAction Stop
+            # The feature source is tried first, but a sources\SxS export carries
+            # only the payload the media itself was short of - IE and the .NET 3.5
+            # group - and never RSAT. Insisting on it would turn a working install
+            # into 0x800F0954, so a failure here falls back to the old behaviour.
+            $arguments = @{ Name = $feature; ErrorAction = 'Stop' }
+            if ($FeatureSource) { $arguments['Source'] = $FeatureSource }
+            $result = $null
+            try {
+                $result = Install-WindowsFeature @arguments
+            }
+            catch {
+                if (-not $FeatureSource) { throw }
+                $why = ($_.Exception.Message -replace '\s+', ' ').Trim()
+                Write-Trace ('  not in the feature source ({0}); retrying from this server and Windows Update' -f $why) 'Warn'
+                $result = Install-WindowsFeature -Name $feature -ErrorAction Stop
+            }
             $elapsed = ((Get-Date) - $started).TotalSeconds
             if (-not $result.Success) {
                 Write-Trace ('  FAILED {0} after {1}: exit code {2}. Install it by hand: Install-WindowsFeature {3}' -f `
@@ -6612,6 +6653,7 @@ elseif ($Restore) {
             try {
                 # Already compared and reported, so the restore does not repeat it.
                 $script:FeatureSourceVersionChecked = $true
+                $script:FeatureSourceIsoPath = $check.Image.ImagePath
                 $isoSource = $check.Source
                 $FeatureSource = $isoSource
                 Invoke-Restore
