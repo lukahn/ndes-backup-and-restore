@@ -1080,6 +1080,14 @@ says so and submits as you instead. That is still a working machine certificate 
 key is in the machine store) but the CA records a user, so the template needs
 Enroll for that user too.
 
+Every attempt clears `servercert.rsp` first, and the whole set of files is removed
+when the function ends. `certreq` writes the CA's answer there whenever the request
+is not issued, and with one already present it stops to ask *"Do you wish to
+overwrite the following file?"* — which under a SYSTEM task nobody answers, so it
+fails with `ERROR_FILE_EXISTS (0x80070050)` and looks like a CA rejection when the
+CA has not been asked anything. A rejected attempt is reported with the CA's own
+words for each template reference tried (name, then V2 OID).
+
 ### A subject the CA overrides, or leaves empty
 
 A machine-capable template builds the subject from Active Directory, so the

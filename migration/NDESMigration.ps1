@@ -4313,7 +4313,9 @@ RequestType = PKCS10
         }
     }
     finally {
-        foreach ($file in $infPath, $reqPath, $cerPath) {
+        # Includes the .rsp: certreq writes the CA's answer there, and a leftover
+        # one makes the next submit stop to ask about overwriting it.
+        foreach ($file in $infPath, $reqPath, $cerPath, ($reqPath -replace '\.req$', '.rsp')) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
         }
     }
@@ -5198,6 +5200,8 @@ function Request-NdesServerCertificate {
     $infPath = Join-Path $workRoot 'servercert.inf'
     $reqPath = Join-Path $workRoot 'servercert.req'
     $cerPath = Join-Path $workRoot 'servercert.cer'
+    # certreq writes the CA's answer here whenever the request is not issued.
+    $rspPath = Join-Path $workRoot 'servercert.rsp'
 
     # The template is NOT named in the INF. certreq resolves a template given to
     # -new before it will build the request, and reports one it cannot resolve as
@@ -5246,11 +5250,19 @@ _continue_ = "dns=$DnsName&"
         #    CA issued it is decided by the presence of the certificate file or a
         #    request ID, not by the exit code: certreq reports a pending request as a
         #    failure on some builds and as success on others.
+        #
+        #    Every attempt starts from a clean set of outputs. certreq writes the CA's
+        #    answer to "<request>.rsp" whenever the request is not issued, and on the
+        #    next run - or the next attempt - it stops to ask "Do you wish to
+        #    overwrite the following file?", which under a SYSTEM task has nobody to
+        #    answer it: ERROR_FILE_EXISTS (0x80070050). A stale file from the previous
+        #    attempt then reads like a CA rejection.
         $submitOutput = ''
         $submitExit = 0
         $requestId = $null
+        $submitAttempts = @()
         foreach ($templateRef in $templateRefs) {
-            Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+            foreach ($file in @($cerPath, $rspPath)) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
             $attrib = 'CertificateTemplate:{0}' -f $templateRef
             $argumentString = '-q -submit -config "{0}" -attrib "{1}" "{2}" "{3}"' -f $CAConfig, $attrib, $reqPath, $cerPath
 
@@ -5264,6 +5276,7 @@ _continue_ = "dns=$DnsName&"
                 $submitOutput = $fallback.Output
                 $submitExit = $fallback.ExitCode
             }
+            $submitAttempts += ('{0} -> exit {1}: {2}' -f $attrib, $submitExit, $(if ($submitOutput) { $submitOutput -replace "`r?`n", ' | ' } else { 'no output' }))
 
             $requestId = $null
             if ($submitOutput -match '(?im)^\s*RequestId:\s*(\d+)') { $requestId = $Matches[1] }
@@ -5274,8 +5287,8 @@ _continue_ = "dns=$DnsName&"
 
         if (-not (Test-Path -LiteralPath $cerPath)) {
             if (-not $requestId) {
-                throw ("The CA did not accept the request for template '{0}' on {1} (exit {2}).`n  {3}`n  Check the template is published on the CA (certsrv.msc > Certificate Templates) and that the requesting account has Read and Enroll on it. -Preflight checks both." -f `
-                        $Template, $CAConfig, $submitExit, $submitOutput)
+                throw ("The CA did not accept the request for template '{0}' on {1}.`n  {2}`n  Check the template is published on the CA (certsrv.msc > Certificate Templates) and that the requesting account has Read and Enroll on it. -Preflight checks both." -f `
+                        $Template, $CAConfig, ($submitAttempts -join "`n  "))
             }
 
             # 3. the request is waiting on the CA. Say so before waiting, because
@@ -5294,7 +5307,10 @@ _continue_ = "dns=$DnsName&"
                 Write-Trace ('Waiting for request {0} (round {1} of {2}, every {3}s)' -f $requestId, $round, $Rounds, $PollSeconds)
                 for ($i = 1; $i -le $PollAttempts; $i++) {
                     Start-Sleep -Seconds $PollSeconds
-                    $retrieveOutput = (Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-retrieve', '-config', $CAConfig, $requestId, $cerPath)).Output
+                    # -f and a clean target: a failed retrieve can leave an empty
+                    # file, and the next one would stop to ask about overwriting it.
+                    Remove-Item -LiteralPath $cerPath -Force -ErrorAction SilentlyContinue
+                    $retrieveOutput = (Invoke-NativeCapture -FilePath $certreq -Arguments @('-q', '-retrieve', '-f', '-config', $CAConfig, $requestId, $cerPath)).Output
                     if ($retrieveOutput) { $lastRetrieve = $retrieveOutput }
                     if ((Test-Path -LiteralPath $cerPath) -and (Get-Item -LiteralPath $cerPath).Length -gt 0) { break }
                     # A denial will never become a certificate, so stop waiting for it.
@@ -5337,10 +5353,11 @@ _continue_ = "dns=$DnsName&"
         return $cert
     }
     finally {
-        # The CSR and the spent request ID are not secrets, but they are also not
-        # worth keeping - and a stale .cer here would be picked up as "issued" by
-        # the next run.
-        foreach ($file in $infPath, $reqPath, $cerPath) {
+        # The CSR, the CA's response and a spent certificate are not secrets, but
+        # they are also not worth keeping: a stale .cer would be read as "issued" by
+        # the next run, and a stale .rsp makes certreq stop to ask about overwriting
+        # it before it will submit anything.
+        foreach ($file in $infPath, $reqPath, $cerPath, $rspPath) {
             if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
         }
     }
